@@ -32,6 +32,8 @@ return function(core, lang)
       { key = "gpsView", page = "display", type = "choice", choices = core.GPS_VIEWS, default = core.GPS_VIEWS[1] },
       { key = "barStyle", page = "display", type = "choice", choices = core.BAR_STYLES, default = core.BAR_STYLES[1] },
       { key = "switchPage", page = "display", type = "bool", default = true },
+      { key = "channelPage", page = "display", type = "bool", default = true },
+      { key = "packSuggest", page = "display", type = "bool", default = true },
       { key = "language", page = "display", shared = true, type = "choice",
         choices = core.LANGUAGES, default = core.LANGUAGES[1] },
     },

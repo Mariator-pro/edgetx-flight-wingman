@@ -1039,47 +1039,93 @@ local function closeChannels(w)
   w.chOpen, w.ch, w.chView = nil, nil, nil
 end
 
--- Wait page menu, top to bottom: the last summary (while one is kept), the
--- switch page (switch page on), the channel page; none with a setup error.
+-- Pack rotation of the active model from the LiPo core (longest rested first):
+-- rows { name, short, pos, cycles, last, days (nil: never flown), pick }, pick the
+-- suggested rows' indexes (nil: no choice). Built again when the LiPo config,
+-- the model, the parallel setting or the day changes. nil with pack suggestion
+-- off, the lipo module off, an older core or no pack.
+local function packsView(w, on)
+  local L, core = w.lipo, w.mods.lipo
+  if not (w.packSuggest and on.lipo and L and core and core.packRotation) then return nil end
+  local dt = getDateTime and getDateTime()
+  local key = tostring(L.lastGeneration) .. "|" .. tostring(core.modelFilename()) .. "|"
+              .. tostring(L.parallel) .. "|" .. tostring(dt and dt.day)
+  if w.packsKey ~= key then
+    local list, pick = core.packRotation(L)
+    local rows = {}
+    for i, p in ipairs(list) do
+      local name, short = packLabel(p.profile)
+      rows[i] = { name = name, short = short, pos = p.pos, cycles = p.cycles, last = p.last, days = p.days }
+    end
+    for _, i in ipairs(pick or {}) do rows[i].pick = true end
+    w.packsKey, w.packsAll = key, #rows >= 1 and { rows = rows, pick = pick } or nil
+  end
+  return w.packsAll
+end
+
+local function closePacks(w)
+  w.pkOpen, w.pkTop = nil, nil
+end
+
+-- Wait page menu, top to bottom: the last summary (while one is kept), the pack
+-- list (pack suggestion on, one pack or more), the switch page (switch page
+-- on), the channel page (channel page on); none with a setup error.
 local function waitMenu(w)
   local items = {}
   if w.setupError then return items end
   if w.postKeep ~= nil then items[#items + 1] = "review" end
+  if w.packs then items[#items + 1] = "packs" end
   if w.switchPage and not w.swMissing then items[#items + 1] = "switches" end
-  items[#items + 1] = "channels"
+  if w.channelPage then items[#items + 1] = "channels" end
   return items
 end
 
--- Elevator moves the menu selection one step per deflection (up: towards the
--- top), armed again in the centre; held still while an aileron hold runs.
--- w.waitSel keeps the entry by name. Returns its index.
+-- Elevator step for the menu and the pack list: -1 (up), 1 (down) or 0; one
+-- per deflection, armed again in the centre, held it repeats like the pack
+-- selection (after 0.5 s every 0.2 s); none while an aileron hold runs.
+local MENU_REPEAT_DELAY, MENU_REPEAT_EVERY = 50, 20   -- getTime units, as in the LiPo core
+local function eleStep(w)
+  if not sticksFree(w) or w.closeSince then
+    w.eleArmed, w.menuRepeatAt = false, nil
+    return 0
+  end
+  local ele = w.ele or 0
+  if math.abs(ele) < CLOSE_DEAD then
+    if w.stickSeen then w.eleArmed = true end
+    w.menuRepeatAt = nil
+  elseif math.abs(ele) <= CLOSE_AIL then
+    w.menuRepeatAt = nil   -- eased off: the next step needs the centre again
+  else
+    local now = getTime()
+    if w.eleArmed or (w.menuRepeatAt and now >= w.menuRepeatAt) then
+      w.menuRepeatAt = now + (w.eleArmed and MENU_REPEAT_DELAY or MENU_REPEAT_EVERY)
+      w.eleArmed = false
+      return ele > 0 and -1 or 1
+    end
+  end
+  return 0
+end
+
+-- The menu selection by elevator (up: towards the top); w.waitSel keeps the
+-- entry by name. Returns its index.
 local function pollMenu(w, items)
   local idx = 1
   for i, k in ipairs(items) do
     if k == w.waitSel then idx = i end
   end
-  if not sticksFree(w) or w.closeSince then
-    w.eleArmed = false
-  else
-    local ele = w.ele or 0
-    if math.abs(ele) < CLOSE_DEAD then
-      if w.stickSeen then w.eleArmed = true end
-    elseif w.eleArmed and math.abs(ele) > CLOSE_AIL then
-      idx = math.max(1, math.min(#items, idx + (ele > 0 and -1 or 1)))
-      w.eleArmed = false
-    end
-  end
+  idx = math.max(1, math.min(#items, idx + eleStep(w)))
   w.waitSel = items[idx]
   return idx
 end
 
 -- Wait page gestures: elevator picks a menu entry, aileron held right a second
--- opens it. The last summary stays for ENDED_HOLD_T; on the switch and channel
--- page aileron held left a second goes back, on the switch page with buttons
+-- opens it. The last summary stays for ENDED_HOLD_T; on the switch, channel and
+-- pack page aileron held left a second goes back (on the pack page the elevator
+-- scrolls, w.pkTop the first row shown, w.pkPer the rows the widget fits), on the switch page with buttons
 -- aileron held right turns to the other page. w.waitHold -1..1 (negative while
 -- held left) for the hint bar, w.waitHint the menu ({ items, sel }).
 local function waitGestures(w, now)
-  if w.switchOpen or w.chOpen then
+  if w.switchOpen or w.chOpen or w.pkOpen then
     local turn = w.switchOpen and w.swStatic and w.swStatic.buttons and (w.ail or 0) > 0
     local sign = turn and 1 or -1
     local hold, done = pollHold(w, now, sign)
@@ -1088,14 +1134,22 @@ local function waitGestures(w, now)
       w.swPage = (w.swPage == 2) and 1 or 2
       done = false
     end
-    if w.switchOpen then
+    if w.pkOpen then
+      if done or not w.packs or w.setupError then closePacks(w)
+      else
+        local last = math.max(1, #w.packs.rows - (w.pkPer or 1) + 1)
+        w.pkTop = math.max(1, math.min(last, (w.pkTop or 1) + eleStep(w)))
+        w.pk = w.packs
+        return
+      end
+    elseif w.switchOpen then
       if done or not w.switchPage or w.setupError then closeSwitches(w)
       else
         w.sw = switchView(w)
         if w.sw then return end
         closeSwitches(w)
       end
-    elseif done or w.setupError then
+    elseif done or not w.channelPage or w.setupError then
       closeChannels(w)
     else
       w.ch = channelView(w)
@@ -1118,6 +1172,8 @@ local function waitGestures(w, now)
   local pick = items[idx]
   if pick == "review" then
     w.reviewAt, w.phase, w.post = now * 10, M.ENDED, w.postKeep
+  elseif pick == "packs" then
+    w.pkOpen, w.pkTop, w.pk = true, 1, w.packs
   elseif pick == "switches" then
     w.switchOpen, w.sw = true, SWITCHES_LOADING   -- the reading starts on the next call
   else
@@ -1131,9 +1187,9 @@ end
 -- the last position far out) and ends only on the close gesture or on arming.
 local function buildPages(w, on, now, connected)
   w.flight, w.pre, w.search, w.post = nil, nil, nil, nil
-  w.waitTitle, w.waitSub = nil, nil
-  w.waitHold, w.waitHint, w.sw, w.ch, w.preReady = nil, nil, nil, nil, false
-  if w.phase ~= M.WAITING or w.searching then closeSwitches(w); closeChannels(w) end
+  w.waitTitle, w.waitSub, w.waitCalc, w.waitCalcT = nil, nil, nil, nil
+  w.waitHold, w.waitHint, w.sw, w.ch, w.pk, w.preReady = nil, nil, nil, nil, nil, false
+  if w.phase ~= M.WAITING or w.searching then closeSwitches(w); closeChannels(w); closePacks(w) end
   local disarmed = w.lastArmed and not w.armed   -- armed -> disarmed edge
   w.lastArmed = w.armed
   if connected then
@@ -1179,6 +1235,9 @@ local function buildPages(w, on, now, connected)
         w.waitTitle, w.waitSub = "MODEL ON USB", "Connect a battery"
       else
         w.waitTitle, w.waitSub = "CHECKING BATTERY", "Calculating..."
+        -- The mascot fills a battery once from connect until the reading
+        -- (start tick and length; without the length it repeats).
+        w.waitCalc, w.waitCalcT = L.connectedSinceTime or now, core.SETTLE_DELAY
       end
     else
       w.pre = preView(w, on, now)
@@ -1189,6 +1248,7 @@ local function buildPages(w, on, now, connected)
     w.post = postView(w, on)
     w.postKeep = w.post
   elseif w.phase == M.WAITING then
+    w.packs = packsView(w, on)
     waitGestures(w, now)
   end
 end
@@ -1394,7 +1454,7 @@ end
 function M.defaultConfig()
   return { schemaVersion = M.CONFIG_SCHEMA_VERSION, generation = 0, models = {}, mascot = M.MASCOTS[1],
            flightTime = M.FLIGHT_TIMES[1], gpsView = M.GPS_VIEWS[1], barStyle = M.BAR_STYLES[1],
-           switchPage = true, language = M.LANGUAGES[1], modes = {} }
+           switchPage = true, channelPage = true, packSuggest = true, language = M.LANGUAGES[1], modes = {} }
 end
 
 -- Returns the config, or nil plus "parse" | "schema" (and a detail text).
@@ -1415,6 +1475,8 @@ function M.loadConfig()
   if cfg.gpsView ~= M.GPS_VIEWS[2] and cfg.gpsView ~= M.GPS_VIEWS[3] then cfg.gpsView = M.GPS_VIEWS[1] end
   if cfg.barStyle ~= M.BAR_STYLES[2] and cfg.barStyle ~= M.BAR_STYLES[3] then cfg.barStyle = M.BAR_STYLES[1] end
   cfg.switchPage = cfg.switchPage ~= false
+  cfg.channelPage = cfg.channelPage ~= false
+  cfg.packSuggest = cfg.packSuggest ~= false
   cfg.language = languageOr(cfg.language, M.LANGUAGES[1])
   if type(cfg.modes) ~= "table" then cfg.modes = {} end   -- switch page: FC modes by model file
   return cfg
@@ -1504,6 +1566,7 @@ function M.resetSettings()
   if not cfg then return false end
   local d = M.defaultConfig()
   cfg.mascot, cfg.gpsView, cfg.barStyle, cfg.switchPage = d.mascot, d.gpsView, d.barStyle, d.switchPage
+  cfg.channelPage, cfg.packSuggest = d.channelPage, d.packSuggest
   return M.saveConfig(cfg)
 end
 
@@ -1530,6 +1593,8 @@ local function pollModules(w, now)
   w.gpsView = cfg and (M.modelSetting(cfg, file, "gpsView") or cfg.gpsView)   -- the model's own first
   w.barStyle = cfg and (M.modelSetting(cfg, file, "barStyle") or cfg.barStyle)
   w.switchPage = not cfg or cfg.switchPage
+  w.channelPage = not cfg or cfg.channelPage
+  w.packSuggest = not cfg or cfg.packSuggest
   local modes = cfg and file and cfg.modes[file] or nil
   if not (sameModes(w.modesEntry, modes) and w.modesEntry.date == modes.date) then w.modesEntry = modes end
   return w.on
@@ -1695,6 +1760,7 @@ function M.tick(w, on)
     w.phase, w.flight, w.pre, w.search, w.post, w.waitHint = M.WAITING, nil, nil, nil, nil, nil
     closeSwitches(w)
     closeChannels(w)
+    closePacks(w)
     clearQr(w)
   end
   -- Finder after the setup check, so a hidden search page stays silent. Input:

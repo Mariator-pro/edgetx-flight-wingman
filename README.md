@@ -59,6 +59,7 @@ Three widgets side by side share a small screen, yet each phase of a flight need
 - **One ready check before take-off:** `GO` when battery, link and GPS are fine and the flight controller allows arming, otherwise `CHECK` with the reason (Betaflight from 2025.12 and INAV name the arming block in plain text). With GPS, it also tells you when the failsafe would not fly the model home (`Failsafe: drop`) or when Betaflight's GPS Rescue still needs more satellites (`GPS Rescue: 6 of 8 sats`).
 - **Setup errors show up before you fly:** a missing core, an unconfigured model or a missing sensor keeps the waiting page with a hint, instead of warnings silently not playing.
 - **See what each switch does:** from the waiting page menu, a page with every switch, its channel, the flight controller's modes and the sounds for each position (can be turned off in Flight Bag under Display).
+- **Which pack next:** the waiting page suggests the pack that rested longest, and `Packs` in its menu lists all packs of the model by rest, cycles and last flight.
 - **Channel monitor:** from the waiting page menu, the model's channels as bars with name and value, like the EdgeTX channel monitor.
 - **Not every model has GPS:** battery, link and GPS can be switched off per model; the remaining columns share the width.
 
@@ -141,10 +142,10 @@ Open **SYS → Tools → Apps → Flight Bag** and set up battery, link and GPS 
 
 Touch and keys don't reach a widget in App mode, so Flight Wingman uses the sticks, and only while disarmed. On a model without a flight controller (no flight mode sensor) it cannot tell armed from disarmed, so there the gestures only work with the throttle stick fully down:
 
-- **Pack selection:** elevator moves the cursor, aileron held right for 1 s confirms. Forgot to choose a pack before arming? Disarm, and the flight page shows the selection again.
+- **Pack selection:** elevator moves the cursor (hold it to keep moving), aileron held right for 1 s confirms. Forgot to choose a pack before arming? Disarm, and the flight page shows the selection again.
 - **Close the search page:** aileron held right for 1 s.
 - **Mute the finder beeps:** on the search page, aileron held left for 1 s (again to unmute); each new search starts with sound.
-- **Waiting page menu:** on the left edge `Last flight` (while there is one), `Switches` and `Channels`. Elevator picks an entry, aileron held right for 1 s opens it; on the switch and channel page aileron held left for 1 s goes back (`Exit`). On radios with customisable buttons (TX15, TX16S MK3) aileron held right for 1 s on the switch page turns to the button page and back (`Buttons`, `Switches`).
+- **Waiting page menu:** on the left edge `Packs` (with two or more packs), `Last flight` (while there is one), `Switches` and `Channels`. Elevator picks an entry, aileron held right for 1 s opens it; on the switch and channel page aileron held left for 1 s goes back (`Exit`). On radios with customisable buttons (TX15, TX16S MK3) aileron held right for 1 s on the switch page turns to the button page and back (`Buttons`, `Switches`).
 
 ---
 
