@@ -10,7 +10,7 @@
 local M = {}
 -- Single source of the version; the settings tool reads VERSION and API as
 -- text from the head of this file (keep them near the top).
-M.VERSION = "1.5.0"
+M.VERSION = "1.5.1"
 M.API     = { 1, 3 }
 
 -- Simulator test data for the flight, preflight or search page (/SCRIPTS/WINGMAN/demo.lua).
@@ -21,11 +21,11 @@ local TICK        = 10    -- getTime() units: 0.1 s
 local MAX_POPS    = 20    -- CRSF frames drained per tick
 
 -- Sibling cores and the interface version Wingman needs: same first number,
--- at least the second.
+-- at least the second. Always the version of the cores shipped with Wingman.
 M.CORES = {
-  lipo = { path = "/SCRIPTS/LIPONY/core.lua",   api = { 1, 0 } },
-  link = { path = "/SCRIPTS/SNTNL/core.lua",    api = { 1, 0 } },
-  gps  = { path = "/SCRIPTS/GPSHOMER/core.lua", api = { 1, 0 } },
+  lipo = { path = "/SCRIPTS/LIPONY/core.lua",   api = { 1, 3 } },
+  link = { path = "/SCRIPTS/SNTNL/core.lua",    api = { 1, 2 } },
+  gps  = { path = "/SCRIPTS/GPSHOMER/core.lua", api = { 1, 2 } },
 }
 
 -- Phases (flightPhase): no telemetry / preflight / flight / after unplugging.
@@ -127,14 +127,11 @@ local function flightPhase(s, up, armed, ready, now)
 end
 M.flightPhase = flightPhase
 M.LINK_LOSS_T, M.ENDED_HOLD_T, M.PRE_HOLD_T = LINK_LOSS_T, ENDED_HOLD_T, PRE_HOLD_T
--- Fresh state: loads the cores once and creates their contexts. err[name] tells
--- why a core is not available ("missing" / "version" / "newer").
-function M.new()
-  local w = { phase = M.WAITING, fs = {}, mods = {}, err = {}, fm = {}, lastTick = 0 }
-  for name, c in pairs(M.CORES) do
-    w.mods[name], w.err[name] = loadCore(c)
-  end
+-- New contexts of the cores and Wingman's own flight phase, as after power-on.
+local function newStates(w)
   local m = w.mods
+  w.phase, w.fs, w.fm = M.WAITING, {}, {}
+  w.lipo, w.link, w.gps = nil, nil, nil
   if m.lipo then
     w.lipo = m.lipo.newContext()
     m.lipo.pollConfig(w.lipo)
@@ -143,6 +140,19 @@ function M.new()
   if m.gps then
     w.gps = m.gps.newState()
     w.gps.useMsp = true
+  end
+end
+
+-- Fresh state: loads the cores once and creates their contexts. err[name] tells
+-- why a core is not available ("missing" / "version" / "newer").
+function M.new()
+  local w = { mods = {}, err = {}, lastTick = 0 }
+  for name, c in pairs(M.CORES) do
+    w.mods[name], w.err[name] = loadCore(c)
+  end
+  newStates(w)
+  local m = w.mods
+  if m.gps then
     w.imperial = m.gps.PARAMS.UNITS == "imperial"   -- the radio's units, read by the GPS core
   end
   if M.DEMO then
@@ -154,16 +164,21 @@ end
 
 local mspFrame   -- MSP reply handler, defined with the MSP functions below
 
--- One queue for all cores: each frame goes to every enabled core.
+-- One queue for all cores: each frame goes to every enabled core. While the
+-- cores rest (search) the queue is emptied without handing anything on, so no
+-- stale frame reaches them when the flight goes on.
 local function pollFrames(w, on)
   if not crossfireTelemetryPop then return end
   for _ = 1, MAX_POPS do
     local cmd, data = crossfireTelemetryPop()
     if cmd == nil then break end
-    mspFrame(w, cmd, data)
-    if on.link and w.link then w.mods.link.handleFrame(w.link, cmd, data) end
-    if on.gps and w.gps then w.mods.gps.handleFrame(w.gps, cmd, data) end
+    if not w.paused then
+      mspFrame(w, cmd, data)
+      if on.link and w.link then w.mods.link.handleFrame(w.link, cmd, data) end
+      if on.gps and w.gps then w.mods.gps.handleFrame(w.gps, cmd, data) end
+    end
   end
+  if w.paused then return end
   -- link core: module ping and the Max Power / Dynamic read after a new link
   if on.link and w.link then w.mods.link.pollModule(w.link) end
 end
@@ -540,6 +555,11 @@ end
 -- Armed works without any sibling core (own armedFromFM). The phase comes from
 -- flightPhase on its own state w.fs (w.phase is the page and may be overridden
 -- below: calculating, setup error); w.preReady is the last tick's GO.
+-- Armed ends a search with resting cores only after this long without a break
+-- (getTime units): right after a new link EdgeTX still reads the last FM text from
+-- before the loss, so a stale "ACRO" turns into the fresh disarmed text meanwhile.
+local SEARCH_ARM_T = 300
+
 local function updatePhase(w, now, on)
   local up = linkUp()
   local fm = getValue("FM")
@@ -548,13 +568,27 @@ local function updatePhase(w, now, on)
   up = up and linkUp()
   w.linkUp = up   -- packets arriving right now (no grace), e.g. for a heartbeat
   w.rssi = getRSSI()   -- 0..99, meaning differs per radio system (CRSF: LQ %, FrSky: dB)
-  local armed = false
+  -- Search with the cores at rest: no phase, no MSP. ENDED_HOLD_T after the
+  -- flight's end the armed proof from before the loss lapses, as on "over".
+  if w.paused and not w.pauseOver and now * 10 - (w.fs.endedAt or 0) >= ENDED_HOLD_T then
+    w.fm.disarmSeen, w.pauseOver = nil, true
+  end
+  local armed = up and armedFromFM(w.fm, fm) or false
+  if w.paused then
+    if armed then w.pauseArmedAt = w.pauseArmedAt or now else w.pauseArmedAt = nil end
+    w.armed = false
+    if not armed or now - w.pauseArmedAt < SEARCH_ARM_T then return end
+    if w.pauseOver then
+      w.searching = nil   -- armed anew after the 30 s: a new flight, the tick starts afresh
+      return
+    end
+    w.paused, w.searchRead, w.pauseArmedAt = nil, nil, nil   -- within the 30 s: the same flight goes on
+  end
   if up then
     w.mode = M.modeText(fm)
     -- Failsafe, rescue or landing from the mode text ("FS", "RTH", "LAND").
     local alertFromFM = w.mods.gps and w.mods.gps.alertFromFM
     w.alert = alertFromFM and alertFromFM(fm) or nil
-    armed = armedFromFM(w.fm, fm)
     w.armBlocked = not armed and M.armBlockedFM(fm)
     local fcFromFM = w.mods.gps and w.mods.gps.fcFromFM
     w.fcGuess = (fcFromFM and fcFromFM(fm)) or w.fcGuess   -- firmware from the FM text (switch page)
@@ -696,7 +730,8 @@ end
 -- known armed state (a disarmed FM text seen on this link) only while disarmed;
 -- without one (no FC or no FM sensor) only with the throttle stick at the bottom.
 local function sticksFree(w)
-  if not w.connected then return true end
+  if w.paused and w.pauseArmedAt then return false end   -- armed, not yet confirmed (search)
+  if not w.connected and not (w.paused and w.linkUp) then return true end
   if w.fm.disarmSeen then return not w.armed end
   return (w.thr or 0) <= THR_LOW
 end
@@ -824,26 +859,86 @@ local function flightView(w, on, now)
   return v
 end
 
--- Search view from the GPS core's own state: home, last position, link.
--- The last source is kept: a new link resets the GPS core's home, while the
--- search page stays until it is closed or the model is armed. The source table
--- lives as long as home and track, so searchView converts the track only once.
+-- Search view. Home (with its altitude) and track are taken from the GPS core
+-- once, at the start of the search. Until the flight is booked the core runs and
+-- gives position, course and satellites; then the cores rest (w.paused) and only
+-- the GPS core's sensor read gives position, satellites and altitude, without
+-- course (the model lies still). Altitude: GPS altitude minus the kept home's.
+-- The source table lives as long as the search, so searchView converts the
+-- track only once.
 local function searchFromGps(w, now)
-  local st, g = w.gps, w.gpsRes or {}
+  local st, gm = w.gps, w.mods.gps
+  if not st then return nil end
   local src = w.searchSrc
-  if st and st.homeLat and st.lastLat then
-    if not src or src.homeLat ~= st.homeLat or src.homeLon ~= st.homeLon or src.track ~= st.track then
-      src = { homeLat = st.homeLat, homeLon = st.homeLon, track = st.track }
-      w.searchSrc = src
-    end
-    src.lat, src.lon, src.course, src.sats, src.alt = st.lastLat, st.lastLon, g.course, g.sats, g.alt
-  elseif src and st and st.lastLat and w.linkUp then
-    src.lat, src.lon = st.lastLat, st.lastLon   -- relinked as a new flight: live position, old home
+  if not src and st.homeLat and st.lastLat then
+    src = { homeLat = st.homeLat, homeLon = st.homeLon, homeAlt = st.homeAlt, track = st.track }
+    w.searchSrc = src
   end
   if not src then return nil end
+  local lat, lon, sats, alt, course
+  if w.paused then
+    local snap = w.searchRead.gpsSnap or {}
+    if snap.gps then lat, lon = snap.gps.lat, snap.gps.lon end
+    sats, alt = snap.sats, snap.alt
+  else
+    local g = w.gpsRes or {}
+    lat, lon, sats, alt, course = st.lastLat, st.lastLon, g.sats, st.lastAlt, g.course
+  end
+  if lat then src.lat, src.lon = lat, lon end
+  if w.linkUp then
+    src.course, src.sats = course, sats
+    if alt and src.homeAlt then src.alt = alt - src.homeAlt else src.alt = nil end
+  else
+    src.course, src.sats, src.alt = nil, nil, nil
+  end
   src.live = w.linkUp
   src.ageS = (not w.linkUp and w.lostAt) and math.floor((now - w.lostAt) / 100) or 0
-  return M.searchView(w.mods.gps, src)
+  return M.searchView(gm, src)
+end
+
+-- The search lets the cores rest once they booked the flight: each switched-on
+-- core past its flight (link lost) and Lipo Nanny's save written. From then on
+-- no announcements and no new flight on a new link; the search reads only the
+-- sensors (w.searchRead: own core states, so the resting ones stay untouched).
+local function flightBooked(w, on)
+  if w.connected then return false end
+  local function over(s) return not s or (s.phase ~= "FLIGHT" and s.phase ~= "PRE") end
+  if on.lipo and w.lipo and (not over(w.lipo) or w.lipo.saveJob) then return false end
+  if on.link and not over(w.link) then return false end
+  if on.gps and not over(w.gps) then return false end
+  return true
+end
+
+-- Sensor reads for the resting search: GPS values and the finder's signal
+-- (RSS of the stronger antenna, at 25 mW with TPWR). w.lostAt: since when the
+-- link is gone (the position's age), kept here while the flight phase rests.
+local function readSearch(w, on, now)
+  local rd, m = w.searchRead, w.mods
+  if w.linkUp then w.lostAt = nil elseif not w.lostAt then w.lostAt = now end
+  rd.gpsSnap, rd.rss, rd.rssKind = nil, nil, nil
+  if on.gps and m.gps then pcall(function() rd.gpsSnap = m.gps.readSnapshot(rd.gps, now * 10) end) end
+  if on.link and m.link then
+    pcall(function()
+      local s = m.link.readSnapshot(rd.link, now * 10)
+      if not s.rssiValid then return end
+      local rss = (s.rss2 ~= nil and s.rss2 ~= 0) and math.max(s.rss1, s.rss2) or s.rss1
+      local ref = m.link.rssiAtRef(rss, s.tpwr)
+      rd.rss, rd.rssKind = ref or rss, ref and "ref" or "raw"
+    end)
+  end
+end
+
+-- After a search with resting cores: start as after power-on (wait page, then
+-- the usual battery check). Last flight stays until a new link, as after a flight.
+local function freshStart(w)
+  newStates(w)
+  w.paused, w.searchRead, w.searching, w.searchClosed, w.searchSrc, w.finder = nil, nil, nil, nil, nil, nil
+  w.pauseOver, w.pauseArmedAt = nil, nil
+  w.connected, w.armed, w.lastArmed, w.linked, w.lostAt, w.flown, w.farOut = false, false, nil, nil, nil, nil, nil
+  w.alerts, w.alertSeen, w.armedSince, w.linkSince, w.lastTimerS, w.lastMode = nil, nil, nil, nil, nil, nil
+  w.reviewAt, w.resumed, w.preReady, w.msp, w.fcInfo, w.armReason = nil, nil, false, nil, nil, nil
+  w.fcGuess, w.mode, w.alert, w.armBlocked, w.linkRes, w.gpsRes = nil, nil, nil, nil, nil, nil
+  if w.lipo then w.lipo.confirmArmed = false end   -- the closing hold must not confirm a pack
 end
 
 -- Time of an alert: seconds since the first arming on this link (before that,
@@ -966,13 +1061,14 @@ local function pollSearchHold(w, now)
   if done and sign < 0 then
     w.finderMuted = not w.finderMuted
   elseif done then
-    w.searching = nil
+    w.searching, w.searchClosed = nil, true   -- found: unplugging does not reopen it
     if w.lipo then w.lipo.confirmArmed = false end   -- the same hold must not confirm a pack
   end
 end
 
--- A new search starts with the finder beeps on.
+-- A new search starts with the finder beeps on and takes home and track anew.
 local function startSearch(w)
+  if not w.searching then w.searchSrc = nil end
   w.searching, w.finderMuted = true, nil
 end
 
@@ -1043,10 +1139,10 @@ end
 -- rows { name, short, pos, cycles, last, days (nil: never flown), pick }, pick the
 -- suggested rows' indexes (nil: no choice). Built again when the LiPo config,
 -- the model, the parallel setting or the day changes. nil with pack suggestion
--- off, the lipo module off, an older core or no pack.
+-- off, the lipo module off or no pack.
 local function packsView(w, on)
   local L, core = w.lipo, w.mods.lipo
-  if not (w.packSuggest and on.lipo and L and core and core.packRotation) then return nil end
+  if not (w.packSuggest and on.lipo and L and core) then return nil end
   local dt = getDateTime and getDateTime()
   local key = tostring(L.lastGeneration) .. "|" .. tostring(core.modelFilename()) .. "|"
               .. tostring(L.parallel) .. "|" .. tostring(dt and dt.day)
@@ -1198,7 +1294,7 @@ local function buildPages(w, on, now, connected)
     elseif not w.linked then   -- a new link (new pack): fresh alerts, no summary
       w.linked, w.linkSince, w.flown, w.lostAt, w.farOut = true, now, false, nil, nil
       w.alerts, w.alertSeen, w.postKeep, w.armedSince, w.reviewAt = {}, {}, nil, nil, nil
-      w.lastTimerS, w.lastMode = nil, nil   -- another model may run without Timer 1
+      w.lastTimerS, w.lastMode, w.searchClosed = nil, nil, nil   -- another model may run without Timer 1
       if not w.searching then w.searchSrc = nil end
     end
     w.resumed = nil
@@ -1211,16 +1307,19 @@ local function buildPages(w, on, now, connected)
     if disarmed and w.flown and w.farOut then startSearch(w) end   -- landed or crashed far out
   elseif w.linked then     -- link just lost: search when the last position is far out
     w.linked, w.lostAt = false, now
-    if w.phase == M.ENDED and w.flown and w.farOut then startSearch(w) end
+    if w.phase == M.ENDED and w.flown and w.farOut and not w.searchClosed then startSearch(w) end
   end
 
   if w.armed then
     w.armedSince = w.armedSince or now
-    w.searching = nil   -- armed again: the flight page
+    w.searching, w.searchClosed = nil, nil   -- armed again: the flight page
   end
   if w.searching then
     w.search = searchFromGps(w, now)
-    if w.search then return end
+    if w.search then
+      if w.phase == M.ENDED and not w.paused then w.postKeep = postView(w, on) end   -- Last flight, frozen at rest
+      return
+    end
     w.searching = nil   -- nothing to show without a position
   end
   if w.phase == M.FLIGHT then
@@ -1678,11 +1777,11 @@ local function appSetupError(w, on)
   local m = w.mods
   if on.lipo ~= false and m.lipo then
     m.lipo.pollConfig(w.lipo)   -- throttled in the core; Wingman may not tick it
-    if #(m.lipo.setupIssues or m.lipo.setupErrors)(w.lipo) > 0 then return true end
+    if #m.lipo.setupIssues(w.lipo) > 0 then return true end
   end
-  -- by id where the core offers it: no texts are built or loaded for the count
-  if on.link ~= false and m.link and #(m.link.setupIssues or m.link.setupErrors)(w.link) > 0 then return true end
-  if on.gps ~= false and m.gps and #(m.gps.setupIssues or m.gps.setupErrors)(w.gps) > 0 then return true end
+  -- by id: no texts are built or loaded for the count
+  if on.link ~= false and m.link and #m.link.setupIssues(w.link) > 0 then return true end
+  if on.gps ~= false and m.gps and #m.gps.setupIssues(w.gps) > 0 then return true end
   return false
 end
 
@@ -1710,10 +1809,16 @@ function M.tick(w, on)
 
   pcall(pollFrames, w, on)
   pcall(updatePhase, w, now, on)
+  if w.paused and not w.searching then freshStart(w) end   -- armed anew after the 30 s
   if not pcall(readTimer, w) then w.timerS = nil end
 
   -- With demo data the cores rest (no announcements from the simulator's sensors).
-  local drive = not w.demo
+  if w.searching and not w.paused and not w.demo and flightBooked(w, on) then
+    w.paused, w.pauseOver, w.pauseArmedAt = true, nil, nil
+    w.searchRead = { gps = w.mods.gps and w.mods.gps.newState(), link = w.mods.link and w.mods.link.newState() }
+  end
+  if w.paused then readSearch(w, on, now) end
+  local drive = not w.demo and not w.paused
   w.lipoOn = drive and on.lipo and w.lipo ~= nil and pcall(w.mods.lipo.tick, w.lipo)
   -- Pack selection by stick (the LiPo core's gestures, locked in flight there
   -- too). Stick gestures rest while the last tick showed a setup error (page hidden).
@@ -1743,6 +1848,7 @@ function M.tick(w, on)
       pcall(pollSearchHold, w, now)
       if not w.searching then w.search = nil end   -- closed by the gesture just now
     end
+    if w.paused and not w.searching then freshStart(w) end
     if w.search then
       if not pcall(updateQr, w, w.search) then clearQr(w) end
     else
@@ -1758,6 +1864,7 @@ function M.tick(w, on)
   w.setupError = #w.setupErrors > 0 or w.appErr
   if w.setupError then
     w.phase, w.flight, w.pre, w.search, w.post, w.waitHint = M.WAITING, nil, nil, nil, nil, nil
+    w.preReady = false   -- no GO while hidden: the 15 s rule waits
     closeSwitches(w)
     closeChannels(w)
     closePacks(w)
@@ -1768,8 +1875,9 @@ function M.tick(w, on)
   if not w.demo then
     local r = w.search and w.search.live and linkRes(w, on)
     local rss = r and r.status == "running" and (r.refRssi or r.linkRssi) or nil
-    if rss == 0 then rss = nil end
     local kind = r and r.refRssi and "ref" or "raw"
+    if w.paused and w.search and w.search.live then rss, kind = w.searchRead.rss, w.searchRead.rssKind end
+    if rss == 0 then rss = nil end
     if not w.search or not pcall(M.updateFinder, w, w.search, rss, now, kind) then w.finder = nil end
   end
 end

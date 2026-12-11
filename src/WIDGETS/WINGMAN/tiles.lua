@@ -32,7 +32,7 @@ return function(K)
     READY_TOP = 322, READY_BOTTOM = 406,               -- ready field under the preflight tiles
     FILL = 0.22,        -- fill: stage colour mixed into the tile by this share
     N = 20, SEG_INSET = 10, SEG_GAP = 4, SEG_LIT = 0.34, SEG_ZONE = 0.16, SEG_OFF = 0.5,   -- bar style Segments
-    STRIP_W = 8, STRIP_INSET = 16,   -- bar style Zones: strip at the tile's outer edge
+    STRIP_W = 8, STRIP_INSET = 16,   -- bar style Zones: strip at the tile's right edge
     MARK_W = 22, MARK_H = 4,         -- bar style Solid: threshold marks at both edges
     GPS_SATS_SHARE = 80,             -- preflight GPS fill: satellites up to this %, a stable fix fills the rest
     WHITE = lcd.RGB(255, 255, 255),
@@ -73,9 +73,8 @@ return function(K)
     return z
   end
 
-  -- Fill of a tile up to pct in the bar style; marks { pct, rgb }, outer: the
-  -- tile's edge at the screen side ("left" / "right") for the zone strip.
-  local function drawFill(L, x, y, w, h, r, pct, rgb, marks, high, outer)
+  -- Fill of a tile up to pct in the bar style; marks { pct, rgb }.
+  local function drawFill(L, x, y, w, h, r, pct, rgb, marks, high)
     local box = COLORS.rgb.box
     pct = math.max(0, math.min(100, pct))
     local style = BAR.style
@@ -100,9 +99,10 @@ return function(K)
     band(x, y, w, h, r, level, y + h, mixRGB(box, rgb, T.FILL))
     band(x, y, w, h, r, level, level + edge, lcd.RGB(rgb[1], rgb[2], rgb[3]))
     if style == "zones" then
+      if #marks == 0 then return end   -- no thresholds (GPS): no strip, no pointer
       local sw, si = L.s(T.STRIP_W), L.s(T.STRIP_INSET)
-      local sx, sy, sh = (outer == "right") and x + w - L.s(4) - sw or x + L.s(4), y + si, h - 2 * si
-      fillRounded(sx, sy, sw, sh, math.floor(sw / 2), COLORS.track)
+      local sx, sy, sh = x + w - L.s(4) - sw, y + si, h - 2 * si
+      lcd.drawFilledRectangle(sx, sy, sw, sh, COLORS.track)   -- square ends like the zones on it
       -- each mark's zone runs to the next mark (low: from the one below, high: up to the one above);
       -- on the fill's scale, so the fill's edge, the pointer and the zone borders line up
       local function zy(p) return math.max(sy, math.min(sy + sh, y + h - math.floor(h * p / 100 + 0.5))) end
@@ -118,8 +118,7 @@ return function(K)
         end
       end
       local py, pw, ph = math.max(sy, math.min(sy + sh, level)), L.s(14), L.s(9)
-      if outer == "right" then fillTri(sx - L.s(4), py, sx - L.s(4) - pw, py - ph, sx - L.s(4) - pw, py + ph, COLORS.fg)
-      else fillTri(sx + sw + L.s(4), py, sx + sw + L.s(4) + pw, py - ph, sx + sw + L.s(4) + pw, py + ph, COLORS.fg) end
+      fillTri(sx - L.s(4), py, sx - L.s(4) - pw, py - ph, sx - L.s(4) - pw, py + ph, COLORS.fg)
       return
     end
     local mw, mh = L.x(T.MARK_W), math.max(2, L.s(T.MARK_H))
@@ -134,13 +133,13 @@ return function(K)
   end
 
   -- One tile. t: title, big (text) or draw(cx, cy, size, col), pct (fill, none
-  -- without), level (0, 1, 2; nil: neutral), marks, high, outer, keep (a "--" keeps
+  -- without), level (0, 1, 2; nil: neutral), marks, high, keep (a "--" keeps
   -- the level colour), sub1, sub1Col, sub2, sub2Col (default muted).
   local function drawTile(L, x, y, w, h, t)
     local r = L.s(T.RADIUS)
     local crit = t.level == 2
     band(x, y, w, h, r, y, y + h, crit and CRIT_COL or COLORS.box)
-    if t.pct and not crit then drawFill(L, x, y, w, h, r, t.pct, levelRGB(t.level), t.marks or {}, t.high, t.outer) end
+    if t.pct and not crit then drawFill(L, x, y, w, h, r, t.pct, levelRGB(t.level), t.marks or {}, t.high) end
     local fg, muted = crit and T.WHITE or COLORS.fg, crit and T.WHITE or COLORS.muted
     local stage = crit and T.WHITE or (t.level == 1 and WARN_COL) or (t.level == 0 and COLORS.ok) or COLORS.fg
     local pad, cx = L.s(20), x + math.floor(w / 2)
@@ -242,7 +241,7 @@ return function(K)
     if b and c[1] then
       drawTile(L, c[1][1], y, c[1][2], h, {
         title = "BATTERY", big = fmt("%d", b.pct), pct = b.pct or 0, level = b.level or 0,
-        marks = batteryMarks(b), outer = "left",
+        marks = batteryMarks(b),
         sub1 = fmt("%.2f V /cell", b.cell), sub1Col = lineCol(b.vLevel), sub2 = fmtMah(b.left) })
     elseif v.packSel and c[1] then   -- disarmed again without a pack: the selection as on the preflight page
       local x, tw, r = c[1][1], c[1][2], L.s(T.RADIUS)
@@ -270,7 +269,7 @@ return function(K)
       drawTile(L, c[3][1], y, c[3][2], h, {
         title = "RANGELIMIT", big = fmt("%d", l.range), keep = unknown, pct = unknown and 100 or (l.range or 0),
         level = unknown and math.max(1, l.stage or 0) or (l.stage or 0),
-        marks = { { not unknown and l.warn, WARN_RGB } }, high = true, outer = "right",
+        marks = { { not unknown and l.warn, WARN_RGB } }, high = true,
         sub1 = fmt("LQ %d %%", l.lq), sub1Col = lineCol(l.lqStage), sub2 = fmt("%d mW", l.tpwr) .. (l.pwrTag and (" (" .. l.pwrTag .. ")") or "") })
     end
   end
@@ -316,7 +315,7 @@ return function(K)
       if b and c[1] and st.batt then
         drawTile(L, c[1][1], y, c[1][2], h, {
           title = "BATTERY", big = fmt("%d", b.pct), pct = b.pct or 0, level = st.batt.level,
-          marks = batteryMarks(b), outer = "left",
+          marks = batteryMarks(b),
           sub1 = fmt("%.2f V /cell", b.cell), sub1Col = lineCol(b.vLevel), sub2 = st.batt.text, sub2Col = K.levelCol(st.batt.level) })
       end
     end
@@ -338,7 +337,7 @@ return function(K)
       local level = math.max(st.link.level or 0, st.lqLevel or 0)
       drawTile(L, c[3][1], y, c[3][2], h, {
         title = "LINK", big = fmt("%d", l.lq), pct = l.lq or 0, level = level,
-        marks = { { l.lqCrit, CRIT_RGB } }, outer = "right",
+        marks = { { l.lqCrit, CRIT_RGB } },
         sub1 = fmt("RSSI %d dBm", l.rssi), sub1Col = lineCol(l.rssiLevel), sub2 = st.link.text, sub2Col = K.levelCol(st.link.level) })
     end
     local fs = w.fs

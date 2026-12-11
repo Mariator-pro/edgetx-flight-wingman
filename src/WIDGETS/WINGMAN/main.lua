@@ -630,1300 +630,1304 @@ local function drawHeader(ctx)
   lcd.drawFilledRectangle(0, hdrH - 1, w, 1, COLORS.rule or COLORS.track)
 end
 
--- ---------------------------------------------------------------------------
--- Search page: radar map left (home in the centre, north up, three rings with
--- an automatic scale), distance, direction, signal and a map QR code right.
--- ---------------------------------------------------------------------------
--- Display units after the radio's setting (GPS Homer reads it). Altitude, speed and
--- vertical speed come in the sensor units set on the radio, so only their labels
--- change; distances are computed in metres and scaled by f. Rings in display units,
--- from ringBig all three labelled in the big unit (half a mile: 0.5, 1, 1.5 mi).
-local UNITS = {
-  metric   = { f = 1, len = "m", spd = "km/h", big = 1000, bigU = "km", vsFull = 5, ringBig = 1000,
-               rings = { 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000 } },
-  imperial = { f = 3.28084, len = "ft", spd = "mph", big = 5280, bigU = "mi", vsFull = 15, ringBig = 2640,
-               rings = { 50, 100, 200, 500, 1000, 2640, 5280, 10560, 26400, 52800, 105600, 264000 } },
-}
-local U = UNITS.metric   -- set per refresh
-local QR_DARK    = lcd.RGB(18, 20, 18)
-local QR_QUIET   = 2      -- white modules around the code
-local UNIT_DROP  = 0.12   -- unit text sits this share of the number height above its box bottom
+-- Pages on the shared column layout (search, flight, preflight, post-flight) in one
+-- block: their helpers free their local slots before the wait page (Lua allows 200).
+local UNITS, U, BAR, NORTH_UP, flightLayout, drawSpeaker, drawSearch, rtext, drawTitle, cutText
+local drawFlight, KEPT, drawPre, packMarquee, drawPost
+do
+  -- ---------------------------------------------------------------------------
+  -- Search page: radar map left (home in the centre, north up, three rings with
+  -- an automatic scale), distance, direction, signal and a map QR code right.
+  -- ---------------------------------------------------------------------------
+  -- Display units after the radio's setting (GPS Homer reads it). Altitude, speed and
+  -- vertical speed come in the sensor units set on the radio, so only their labels
+  -- change; distances are computed in metres and scaled by f. Rings in display units,
+  -- from ringBig all three labelled in the big unit (half a mile: 0.5, 1, 1.5 mi).
+  UNITS = {
+    metric   = { f = 1, len = "m", spd = "km/h", big = 1000, bigU = "km", vsFull = 5, ringBig = 1000,
+                 rings = { 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000 } },
+    imperial = { f = 3.28084, len = "ft", spd = "mph", big = 5280, bigU = "mi", vsFull = 15, ringBig = 2640,
+                 rings = { 50, 100, 200, 500, 1000, 2640, 5280, 10560, 26400, 52800, 105600, 264000 } },
+  }
+  U = UNITS.metric   -- set per refresh
+  local QR_DARK    = lcd.RGB(18, 20, 18)
+  local QR_QUIET   = 2      -- white modules around the code
+  local UNIT_DROP  = 0.12   -- unit text sits this share of the number height above its box bottom
 
--- Ring spacing in display units: three rings hold everything with 10 % margin.
-local function ringStep(maxD)
-  for _, s in ipairs(U.rings) do
-    if 3 * s >= maxD * 1.1 then return s end
-  end
-  return U.rings[#U.rings]
-end
-
--- Metres as display text: m or ft, from 1 km or 1 mi (after rounding) in those with one decimal.
-local function fmtDist(m)
-  local d = math.floor(m * U.f + 0.5)
-  if d < U.big then return string.format("%d", d), U.len end
-  return string.format("%.1f", m * U.f / U.big), U.bigU
-end
-local function distText(m)
-  if not m then return "--" end
-  local v, u = fmtDist(m)
-  return v .. " " .. u
-end
-
-local function fmtAge(s)
-  if s < 60 then return string.format("%d s old", s) end
-  return string.format("%d min old", math.floor(s / 60))
-end
-
--- Arrow with its tip len px from (cx, cy) towards deg (0 = up = north).
-local function drawArrow(cx, cy, len, deg, col)
-  local function pt(a, r)
-    local rad = math.rad(a)
-    return math.floor(cx + r * math.sin(rad) + 0.5), math.floor(cy - r * math.cos(rad) + 0.5)
-  end
-  local x1, y1 = pt(deg, len)
-  local x2, y2 = pt(deg + 145, len * 0.8)
-  local x3, y3 = pt(deg - 145, len * 0.8)
-  fillTri(x1, y1, x2, y2, x3, y3, col)
-end
-
--- Centre x of a label kept inside xmin..xmax.
-local function labelX(x, text, xmin, xmax)
-  local half = math.floor(textW(text, SMLSIZE) / 2)
-  return math.max(xmin + half, math.min(xmax - half, x))
-end
-
-local function drawMap(v, x0, y0, s, pad)
-  local fh = fontH(SMLSIZE)
-  local half = math.floor(s / 2)
-  local cx, cy = x0 + half, y0 + half
-  local R = half - fh - pad
-  if COLORS.disk then lcd.drawFilledCircle(cx, cy, R + pad, COLORS.disk) end
-
-  local step = ringStep(v.maxM * U.f)
-  local k = R / (3 * step) * U.f   -- px per metre
-  local function xy(n, e) return math.floor(cx + e * k + 0.5), math.floor(cy - n * k + 0.5) end
-  local mx, my = xy(v.n, v.e)
-  local hr = math.floor(fh * 0.8)
-  -- Model label above the dot; the ring labels go to the bottom of the rings
-  -- when one of them would touch it at the top.
-  local mText = v.live and "MODEL" or "LAST POSITION"
-  local mlx   = labelX(mx, mText, x0, x0 + s)
-  local mHalf = math.floor(textW(mText, SMLSIZE) / 2)
-  local mTop  = my - hr - fh
-  local rings, below = {}, false
-  for i = 1, 3 do
-    local r = math.floor(R * i / 3)
-    local d = step * i
-    local label = (d >= U.big or step >= U.ringBig) and string.format("%g %s", d / U.big, U.bigU) or string.format("%d %s", d, U.len)
-    rings[i] = { r = r, label = label }
-    local ly, lw = cy - r + 2, textW(label, SMLSIZE)
-    if cx + pad < mlx + mHalf and cx + pad + lw > mlx - mHalf and ly < mTop + fh and ly + fh > mTop then
-      below = true
+  -- Ring spacing in display units: three rings hold everything with 10 % margin.
+  local function ringStep(maxD)
+    for _, s in ipairs(U.rings) do
+      if 3 * s >= maxD * 1.1 then return s end
     end
+    return U.rings[#U.rings]
   end
-  for _, ring in ipairs(rings) do
-    lcd.drawCircle(cx, cy, ring.r, COLORS.rule or COLORS.track)
-    dtext(cx + pad, below and (cy + ring.r - 2 - fh) or (cy - ring.r + 2), ring.label, COLORS.muted, SMLSIZE)
-  end
-  local rl = R + math.floor((half - R) / 2)
-  dtext(cx, cy - rl - math.floor(fh / 2), "N", COLORS.fg, SMLSIZE + CENTER)
-  dtext(cx + rl, cy - math.floor(fh / 2), "E", COLORS.muted, SMLSIZE + CENTER)
-  dtext(cx, cy + rl - math.floor(fh / 2), "S", COLORS.muted, SMLSIZE + CENTER)
-  dtext(cx - rl, cy - math.floor(fh / 2), "W", COLORS.muted, SMLSIZE + CENTER)
 
-  -- Track inlined and without zero-length segments: up to 50 points per call.
-  local trail, line, floor = COLORS.trail, lcd.drawLine, math.floor
-  local px, py
-  for _, p in ipairs(v.track) do
-    local x, y = floor(cx + p[2] * k + 0.5), floor(cy - p[1] * k + 0.5)
-    if px and (x ~= px or y ~= py) then
-      line(px, py, x, y, SOLID, trail)
-      line(px + 1, py, x + 1, y, SOLID, trail)
+  -- Metres as display text: m or ft, from 1 km or 1 mi (after rounding) in those with one decimal.
+  local function fmtDist(m)
+    local d = math.floor(m * U.f + 0.5)
+    if d < U.big then return string.format("%d", d), U.len end
+    return string.format("%.1f", m * U.f / U.big), U.bigU
+  end
+  local function distText(m)
+    if not m then return "--" end
+    local v, u = fmtDist(m)
+    return v .. " " .. u
+  end
+
+  local function fmtAge(s)
+    if s < 60 then return string.format("%d s old", s) end
+    return string.format("%d min old", math.floor(s / 60))
+  end
+
+  -- Arrow with its tip len px from (cx, cy) towards deg (0 = up = north).
+  local function drawArrow(cx, cy, len, deg, col)
+    local function pt(a, r)
+      local rad = math.rad(a)
+      return math.floor(cx + r * math.sin(rad) + 0.5), math.floor(cy - r * math.cos(rad) + 0.5)
     end
-    px, py = x, y
+    local x1, y1 = pt(deg, len)
+    local x2, y2 = pt(deg + 145, len * 0.8)
+    local x3, y3 = pt(deg - 145, len * 0.8)
+    fillTri(x1, y1, x2, y2, x3, y3, col)
   end
-  thickLine(cx, cy, mx, my, WARN_COL, DOTTED)
 
-  local hs = fh
-  local hx, hy = cx - math.floor(hs / 2), cy - math.floor(hs / 2)
-  lcd.drawFilledRectangle(hx, hy, hs, hs, COLORS.disk or COLORS.box)
-  lcd.drawRectangle(hx, hy, hs, hs, COLORS.fg, 2)
-  dtext(cx, cy - math.floor(fh / 2), "H", COLORS.fg, SMLSIZE + CENTER)
-
-  if v.live then
-    lcd.drawFilledCircle(mx, my, hr, COLORS.halo)
-    if v.course then
-      drawArrow(mx, my, math.floor(hr * 0.75), v.course, CRIT_COL)
-    else
-      lcd.drawFilledCircle(mx, my, math.floor(hr / 3), CRIT_COL)
-    end
-    dtext(mlx, mTop, mText, CRIT_COL, SMLSIZE + CENTER)
-  else
-    lcd.drawCircle(mx, my, hr, WARN_COL)
-    lcd.drawFilledCircle(mx, my, math.floor(hr / 3), WARN_COL)
-    dtext(mlx, mTop, mText, WARN_COL, SMLSIZE + CENTER)
+  -- Centre x of a label kept inside xmin..xmax.
+  local function labelX(x, text, xmin, xmax)
+    local half = math.floor(textW(text, SMLSIZE) / 2)
+    return math.max(xmin + half, math.min(xmax - half, x))
   end
-end
 
--- ---------------------------------------------------------------------------
--- Flight page: three columns, battery left, GPS middle, link right. Each column:
--- title, big value with caption, a bar or the compass, values below. Positions
--- are laid out for 800 x 480 (body 418 px under the header) and scaled to the
--- zone; text is placed by its baseline.
--- ---------------------------------------------------------------------------
-local BODY_H    = 418
-local GPS_W     = 200   -- GPS column in the 800 px design with all three modules on
-local BASELINE  = 0.76   -- baseline inside a text box, as a share of its reported height
--- Capital letters inside a text box (share of its reported height), for centring
--- a word in a bar; measured on BOLD in the 800 x 480 simulator.
-local CAP_TOP, CAP_H = 0.185, 0.593
--- Battery and link bar, 34 px high; style from the settings tool: "solid",
--- "segments" (N blocks, unlit blocks in a threshold zone in its colour mixed into
--- the track by ZONE_TRACK) or "zones" (thinner bar, a zone strip and a pointer).
-local BAR = { TOP = 170, BOTTOM = 204, N = 20, ZONE_TRACK = 0.8, style = "solid" }
+  local function drawMap(v, x0, y0, s, pad)
+    local fh = fontH(SMLSIZE)
+    local half = math.floor(s / 2)
+    local cx, cy = x0 + half, y0 + half
+    local R = half - fh - pad
+    if COLORS.disk then lcd.drawFilledCircle(cx, cy, R + pad, COLORS.disk) end
 
--- Draws the bar in a style other than Solid and returns true; false for Solid,
--- which the caller draws. inner: side of a vertical bar facing the page (1 right,
--- -1 left); the other arguments as BAR.drawSegments.
-function BAR.drawStyled(L, x, y, w, h, vertical, inner, pct, solid, col, resCol, marks, high)
-  if BAR.style == "segments" then
-    BAR.drawSegments(x, y, w, h, vertical, L.s(3), pct, solid, col, resCol, marks, high)
-  elseif BAR.style == "zones" then
-    BAR.drawZones(L, x, y, w, h, vertical, inner, pct, solid, col, resCol, marks, high)
-  else
-    return false
-  end
-  return true
-end
-
--- Zones style: the bar (lightened end from solid % on) and beside it, towards the
--- page, a strip with each mark's zone in full colour and a pointer at pct.
-function BAR.drawZones(L, x, y, w, h, vertical, inner, pct, solid, col, resCol, marks, high)
-  local st, g, r = math.max(2, L.s(6)), math.max(1, L.s(4)), L.s(4)
-  local len = vertical and h or w
-  local bt = (vertical and w or h) - st - g   -- bar thickness
-  local fl = math.floor(len * math.max(0, math.min(100, pct or 0)) / 100)
-  local sl = math.min(fl, math.floor(len * math.max(0, math.min(100, solid)) / 100))
-  local sx, sy, sw, sh = x, y + bt + g, w, st   -- strip
-  if vertical then
-    local bx = (inner < 0) and x + st + g or x
-    sx, sy, sw, sh = (inner < 0) and x or x + bt + g, y, st, h
-    fillRounded(bx, y, bt, h, r, COLORS.track)
-    for i = (fl > sl) and 1 or 2, 2 do
-      local l, c = (i == 1) and fl or sl, (i == 1) and resCol or col
-      if l >= 2 * r then fillRounded(bx, y + h - l, bt, l, r, c)
-      elseif l > 0 then lcd.drawFilledRectangle(bx + r, y + h - l, bt - 2 * r, l, c) end
-    end
-  else
-    fillRounded(x, y, w, bt, r, COLORS.track)
-    if fl > sl then fillBar(x, y, fl, bt, r, resCol) end
-    if sl > 0 and fillBar(x, y, sl, bt, r, col) and fl > sl then lcd.drawFilledRectangle(x + sl - r, y, r, bt, col) end
-  end
-  -- A mark's zone runs to the next mark (low: from below it to it, high: from it up).
-  local sr = math.floor((st - 1) / 2)   -- strip ends rounded, zones squared where they meet
-  fillRounded(sx, sy, sw, sh, sr, COLORS.track)
-  for _, m in ipairs(marks) do
-    local p = m[1]
-    if p then
-      local a, b = high and p or 0, high and 100 or p
-      for _, o in ipairs(marks) do
-        local q = o[1]
-        if q and high and q > p and q < b then b = q end
-        if q and not high and q < p and q > a then a = q end
+    local step = ringStep(v.maxM * U.f)
+    local k = R / (3 * step) * U.f   -- px per metre
+    local function xy(n, e) return math.floor(cx + e * k + 0.5), math.floor(cy - n * k + 0.5) end
+    local mx, my = xy(v.n, v.e)
+    local hr = math.floor(fh * 0.8)
+    -- Model label above the dot; the ring labels go to the bottom of the rings
+    -- when one of them would touch it at the top.
+    local mText = v.live and "MODEL" or "LAST POSITION"
+    local mlx   = labelX(mx, mText, x0, x0 + s)
+    local mHalf = math.floor(textW(mText, SMLSIZE) / 2)
+    local mTop  = my - hr - fh
+    local rings, below = {}, false
+    for i = 1, 3 do
+      local r = math.floor(R * i / 3)
+      local d = step * i
+      local label = (d >= U.big or step >= U.ringBig) and string.format("%g %s", d / U.big, U.bigU) or string.format("%d %s", d, U.len)
+      rings[i] = { r = r, label = label }
+      local ly, lw = cy - r + 2, textW(label, SMLSIZE)
+      if cx + pad < mlx + mHalf and cx + pad + lw > mlx - mHalf and ly < mTop + fh and ly + fh > mTop then
+        below = true
       end
-      local pa, pb, c = math.floor(len * a / 100), math.floor(len * math.min(100, b) / 100), rgb(m[2])
-      if pb - pa < 2 * sr then
-        if vertical then lcd.drawFilledRectangle(sx, sy + h - pb, sw, pb - pa, c)
-        else lcd.drawFilledRectangle(sx + pa, sy, pb - pa, sh, c) end
-      elseif vertical then
-        local zy = sy + h - pb
-        fillRounded(sx, zy, sw, pb - pa, sr, c)
-        if pb < len then lcd.drawFilledRectangle(sx, zy, sw, sr, c) end
-        if pa > 0 then lcd.drawFilledRectangle(sx, zy + pb - pa - sr, sw, sr, c) end
+    end
+    for _, ring in ipairs(rings) do
+      lcd.drawCircle(cx, cy, ring.r, COLORS.rule or COLORS.track)
+      dtext(cx + pad, below and (cy + ring.r - 2 - fh) or (cy - ring.r + 2), ring.label, COLORS.muted, SMLSIZE)
+    end
+    local rl = R + math.floor((half - R) / 2)
+    dtext(cx, cy - rl - math.floor(fh / 2), "N", COLORS.fg, SMLSIZE + CENTER)
+    dtext(cx + rl, cy - math.floor(fh / 2), "E", COLORS.muted, SMLSIZE + CENTER)
+    dtext(cx, cy + rl - math.floor(fh / 2), "S", COLORS.muted, SMLSIZE + CENTER)
+    dtext(cx - rl, cy - math.floor(fh / 2), "W", COLORS.muted, SMLSIZE + CENTER)
+
+    -- Track inlined and without zero-length segments: up to 50 points per call.
+    local trail, line, floor = COLORS.trail, lcd.drawLine, math.floor
+    local px, py
+    for _, p in ipairs(v.track) do
+      local x, y = floor(cx + p[2] * k + 0.5), floor(cy - p[1] * k + 0.5)
+      if px and (x ~= px or y ~= py) then
+        line(px, py, x, y, SOLID, trail)
+        line(px + 1, py, x + 1, y, SOLID, trail)
+      end
+      px, py = x, y
+    end
+    thickLine(cx, cy, mx, my, WARN_COL, DOTTED)
+
+    local hs = fh
+    local hx, hy = cx - math.floor(hs / 2), cy - math.floor(hs / 2)
+    lcd.drawFilledRectangle(hx, hy, hs, hs, COLORS.disk or COLORS.box)
+    lcd.drawRectangle(hx, hy, hs, hs, COLORS.fg, 2)
+    dtext(cx, cy - math.floor(fh / 2), "H", COLORS.fg, SMLSIZE + CENTER)
+
+    if v.live then
+      lcd.drawFilledCircle(mx, my, hr, COLORS.halo)
+      if v.course then
+        drawArrow(mx, my, math.floor(hr * 0.75), v.course, CRIT_COL)
       else
-        fillRounded(sx + pa, sy, pb - pa, sh, sr, c)
-        if pa > 0 then lcd.drawFilledRectangle(sx + pa, sy, sr, sh, c) end
-        if pb < len then lcd.drawFilledRectangle(sx + pb - sr, sy, sr, sh, c) end
+        lcd.drawFilledCircle(mx, my, math.floor(hr / 3), CRIT_COL)
       end
-    end
-  end
-  if not pct then return end
-  local tri, ps, pd, pg = lcd.drawFilledTriangle or lcd.drawTriangle, math.max(3, L.s(6)), math.max(4, L.s(8)), L.s(2)
-  if vertical then
-    local py, tx = y + h - fl, (inner < 0) and sx - pg or sx + sw + pg
-    local bx = (inner < 0) and tx - pd or tx + pd
-    tri(tx, py, bx, py - ps, bx, py + ps, COLORS.fg)
-  else
-    local px, ty = x + fl, sy + sh + pg
-    tri(px, ty, px - ps, ty + pd, px + ps, ty + pd, COLORS.fg)
-  end
-end
-
--- Segmented bar over x, y, w, h (vertical: filled from the bottom), gap px between
--- blocks: lit up to pct in col, from solid % on in resCol (the lightened end; 100: none).
--- marks { pct, rgb }: an unlit block whose middle is below a mark (above with high)
--- takes the nearest such mark's zone colour.
-function BAR.drawSegments(x, y, w, h, vertical, gap, pct, solid, col, resCol, marks, high)
-  local len, n = vertical and h or w, BAR.N
-  local step = 100 / n
-  for i = 0, n - 1 do
-    local a = math.floor(i * (len + gap) / n)
-    local b = math.floor((i + 1) * (len + gap) / n) - gap
-    local lo, c = i * step, COLORS.track
-    if (pct or 0) > lo then
-      c = (lo >= solid) and resCol or col
+      dtext(mlx, mTop, mText, CRIT_COL, SMLSIZE + CENTER)
     else
-      local mid, zone, best = lo + step / 2, nil, nil
-      for _, m in ipairs(marks) do
-        local p = m[1]
-        if p and ((high and mid >= p) or (not high and mid < p))
-           and (not best or (high and p > best) or (not high and p < best)) then zone, best = m[2], p end
-      end
-      if zone then c = mixRGB(zone, COLORS.rgb.track, BAR.ZONE_TRACK) end
-    end
-    if vertical then lcd.drawFilledRectangle(x, y + h - b, w, b - a, c)
-    else lcd.drawFilledRectangle(x + a, y, b - a, h, c) end
-  end
-end
-local FONTS_LRG = { hero = DBLSIZE, unit = MIDSIZE, cap = SMLSIZE, label = TINSIZE or SMLSIZE,
-                    value = 0, side = MIDSIZE, title = SMLSIZE, stage = BOLD, ready = DBLSIZE }
-local FONTS_STD = { hero = DBLSIZE, unit = 0, cap = SMLSIZE, label = TINSIZE or SMLSIZE,
-                    value = SMLSIZE, side = 0, title = SMLSIZE, stage = SMLSIZE, ready = MIDSIZE }
-local STAGE_COL = { [1] = WARN_COL, [2] = CRIT_COL }
--- Colour from a core's level (0 ok, 1 warning, 2 critical): big values and
--- status green, yellow or red; small values text colour, yellow or red.
-local function levelCol(lvl) return (lvl == nil) and COLORS.fg or STAGE_COL[lvl] or COLORS.ok end   -- no level: neutral
-local function smallCol(lvl) return STAGE_COL[lvl] or COLORS.fg end
-
--- Layout context: x from the 800 px design, y from the 418 px body, sizes by the smaller factor.
-local function flightLayout(z)
-  local kx, ky = z.w / 800, (z.h - HDR_H) / BODY_H
-  local L = { kx = kx, ky = ky, k = math.min(kx, ky), top = HDR_H,
-              f = (z.w >= 700) and FONTS_LRG or FONTS_STD }
-  function L.x(v) return math.floor(v * kx + 0.5) end
-  function L.y(v) return HDR_H + math.floor(v * ky + 0.5) end
-  function L.s(v) return math.max(1, math.floor(v * L.k + 0.5)) end
-  return L
-end
-
--- Speaker glyph h px high, left edge x, centred on cy; accent while lit (a finder beep),
--- struck through when muted. The sizes per h are kept (the switch page draws many).
-local drawSpeaker
-do
-  local geo = {}
-  function drawSpeaker(x, cy, h, lit, muted, ops)
-    local col = lit and COLORS.accent or COLORS.muted
-    local rect = ops and rec(ops, lcd.drawFilledRectangle) or lcd.drawFilledRectangle
-    local g = geo[h]
-    if not g then
-      g = { math.max(2, math.floor(h * 0.25)), math.max(2, math.floor(h * 0.2)), math.max(3, math.floor(h * 0.45)), math.floor(h * 0.45) }
-      geo[h] = g
-    end
-    local bw, bt, cw, ch = g[1], g[2], g[3], g[4]
-    rect(x, cy - bt, bw, 2 * bt, col)
-    fillTri(x + bw, cy - bt, x + bw + cw, cy - ch, x + bw + cw, cy + ch, col, ops)
-    fillTri(x + bw, cy - bt, x + bw + cw, cy + ch, x + bw, cy + bt, col, ops)
-    if muted then thickLine(x - 1, cy + ch, x + bw + cw, cy - ch, COLORS.fg) end
-  end
-end
-
--- Finder strength 0..1 as 20 segments over w.
-local FINDER_SEGS = 20
-local function drawSegBar(x, y, w, h, frac)
-  local gap = math.max(1, math.floor(h / 2))
-  local seg = (w - (FINDER_SEGS - 1) * gap) / FINDER_SEGS
-  local n = math.floor(frac * FINDER_SEGS + 0.5)
-  for i = 0, FINDER_SEGS - 1 do
-    local sx = x + math.floor(i * (seg + gap))
-    lcd.drawFilledRectangle(sx, y, math.max(1, math.floor(seg)), h, i < n and COLORS.accent or COLORS.track)
-  end
-end
-
--- Search page (right panel and the page itself); after flightLayout for the title.
-local function drawSearchInfo(ctx, v, x0, y0, pw, ph, pad)
-  local p = 2 * pad
-  local x, y, right, bottom = x0 + p, y0 + p, x0 + pw - p, y0 + ph - p
-  local fh = fontH(SMLSIZE)
-
-  -- Bottom row, always reserved: the two aileron holds (mute left, close right).
-  local top = drawStickHint(ctx.zone, { left = ctx.w.finderMuted and "Sound on" or "Mute", right = "Close",
-                            hold = ctx.w.searchHold, stick = ctx.w.stick, armed = ctx.w.closeArmed, cx = x0 + math.floor(pw / 2) })
-  bottom = math.min(bottom - fh, top) - p
-
-  -- Title with the accent square of the column titles, bold like Lipo Nanny's
-  -- SELECT PACK; LINK LOST tag while the position is not live.
-  local L  = flightLayout(ctx.zone)
-  local th = fontH(BOLD)
-  local sq = L.s(11)
-  lcd.drawFilledRectangle(x, y + math.floor((th - sq) / 2), sq, sq, COLORS.accent)
-  dtext(x + sq + L.s(8), y, "SEARCH MODEL", COLORS.accent, BOLD)
-  if not v.live then
-    local tw = textW("LINK LOST", SMLSIZE) + 2 * p
-    local ty = y + math.floor((th - fh) / 2)
-    fillRounded(right - tw, ty, tw, fh, FIELD_R, CRIT_COL)
-    dtext(right - math.floor(tw / 2), ty, "LINK LOST", WHITE, SMLSIZE + CENTER)
-  end
-  y = y + th + p
-
-  -- Distance from home, direction home -> model on the same row.
-  -- 800 px: DBLSIZE distance, MIDSIZE unit and direction; smaller screens one step
-  -- below each, so the signal line still fits above the QR code
-  local wide = ctx.zone.w >= 700
-  local big, dirF = wide and DBLSIZE or MIDSIZE, wide and MIDSIZE or 0
-  local bh, dh = fontH(big), fontH(dirF)
-  -- Signal, altitude and sats as one line with the finder bar below; where that
-  -- would leave too little room for the QR code, only the signal as a column
-  -- beside the distance.
-  local barH = math.max(3, math.floor(fh / 4))
-  local lineMode = bottom - (y + fh + bh + p + fh + p + barH + p) >= 3 * 33
-  -- Finder signal in dBm; without it the radio's link value in %.
-  local sigNum = v.signal and tostring(v.signal) or ((v.live and ctx.w.rssi) and string.format("%d%%", ctx.w.rssi) or "--")
-  local sigUnit = v.signal and "dBm" or ""
-  -- speaker lit 150 ms after a beep, at most half the gap so fast beeps still blink
-  local lit = not v.muted and v.beepAt and getTime() - v.beepAt < math.min(15, (v.beepGap or 30) / 2)
-
-  dtext(x, y, "FROM HOME", COLORS.muted, SMLSIZE)
-  local num, unit = fmtDist(v.distM)
-  local deg = string.format("%d\194\176", math.floor(v.bearing + 0.5) % 360)
-  local sec = v.sector .. " "
-  local cr = math.floor(dh / 2)
-  local dx = right - textW(deg, dirF) - textW(sec, dirF)
-  local gx = dx - pad - cr
-  if not lineMode then
-    -- centred in the gap between the distance and the direction; left out when
-    -- a long distance and direction leave no room
-    local left = math.max(x + textW("FROM HOME", SMLSIZE), x + textW(num, big) + pad + textW(unit, dirF)) + p
-    local room = gx - cr - p - left
-    local function colW(f) return math.max(textW("SIGNAL", SMLSIZE) + pad + fh, textW(sigNum, f) + pad + textW(sigUnit, dirF)) end
-    local nf = (colW(big) <= room) and big or dirF
-    if colW(nf) <= room then
-      local cx = left + math.floor((room - colW(nf)) / 2)
-      dtext(cx, y, "SIGNAL", COLORS.muted, SMLSIZE)
-      if v.signal then drawSpeaker(cx + textW("SIGNAL", SMLSIZE) + pad, y + math.floor(fh / 2), fh, lit, v.muted) end
-      local ny = y + fh + math.floor((bh - fontH(nf)) / 2)
-      dtext(cx, ny, sigNum, v.live and COLORS.fg or COLORS.muted, nf)
-      if sigUnit ~= "" then
-        dtext(cx + textW(sigNum, nf) + pad, ny + fontH(nf) - dh - math.floor(fontH(nf) * UNIT_DROP), sigUnit, COLORS.muted, dirF)
-      end
+      lcd.drawCircle(mx, my, hr, WARN_COL)
+      lcd.drawFilledCircle(mx, my, math.floor(hr / 3), WARN_COL)
+      dtext(mlx, mTop, mText, WARN_COL, SMLSIZE + CENTER)
     end
   end
-  y = y + fh
-  dtext(x, y, num, COLORS.fg, big)
-  dtext(x + textW(num, big) + pad, y + bh - dh - math.floor(bh * UNIT_DROP), unit, COLORS.muted, dirF)
-  local dy = y + math.floor((bh - dh) / 2)
-  dtext(dx, dy, sec, COLORS.fg, dirF)
-  dtext(dx + textW(sec, dirF), dy, deg, COLORS.muted, dirF)
-  lcd.drawCircle(gx, dy + cr, cr, COLORS.rule or COLORS.track)
-  drawArrow(gx, dy + cr, cr - 2, v.bearing, v.live and COLORS.ok or COLORS.muted)
-  y = y + bh + p
 
-  -- Without link the line and bar mean nothing: left out, their room kept so
-  -- the QR code keeps its size.
-  if lineMode and v.live then
-    -- the three pairs spread evenly over the width
-    local cells = {
-      { "SIGNAL ", v.signal and (sigNum .. " dBm") or sigNum },
-      { "ALT ", fmt("%d " .. U.len, v.alt) },
-      { "SATS ", v.sats and tostring(v.sats) or "--", smallCol(v.satsLevel) },
-    }
-    local used = 0
-    for _, c in ipairs(cells) do used = used + textW(c[1], SMLSIZE) + textW(c[2], SMLSIZE) end
-    local spread = math.max(pad, math.floor((right - x - used) / 2))
-    local cx = x
-    for _, c in ipairs(cells) do
-      dtext(cx, y, c[1], COLORS.muted, SMLSIZE)
-      cx = cx + textW(c[1], SMLSIZE)
-      dtext(cx, y, c[2], c[3] or COLORS.fg, SMLSIZE)
-      cx = cx + textW(c[2], SMLSIZE) + spread
-    end
-    y = y + fh + p
-    -- finder bar over the width, the speaker at its right end
-    local spW = v.signal and fh or 0
-    drawSegBar(x, y, right - x - spW, barH, v.strength or 0)
-    if v.signal then drawSpeaker(right - math.floor(fh * 0.8), y + math.floor(barH / 2), fh, lit, v.muted) end
-    y = y + barH + p
-  elseif lineMode then
-    y = y + fh + p + barH + p
-  end
+  -- ---------------------------------------------------------------------------
+  -- Flight page: three columns, battery left, GPS middle, link right. Each column:
+  -- title, big value with caption, a bar or the compass, values below. Positions
+  -- are laid out for 800 x 480 (body 418 px under the header) and scaled to the
+  -- zone; text is placed by its baseline.
+  -- ---------------------------------------------------------------------------
+  local BODY_H    = 418
+  local GPS_W     = 200   -- GPS column in the 800 px design with all three modules on
+  local BASELINE  = 0.76   -- baseline inside a text box, as a share of its reported height
+  -- Capital letters inside a text box (share of its reported height), for centring
+  -- a word in a bar; measured on BOLD in the 800 x 480 simulator.
+  local CAP_TOP, CAP_H = 0.185, 0.593
+  -- Battery and link bar, 34 px high; style from the settings tool: "solid",
+  -- "segments" (N blocks, unlit blocks in a threshold zone in its colour mixed into
+  -- the track by ZONE_TRACK) or "zones" (thinner bar, a zone strip and a pointer).
+  BAR = { TOP = 170, BOTTOM = 204, N = 20, ZONE_TRACK = 0.8, style = "solid" }
 
-  -- QR code bottom left, position text beside it.
-  local qr = v.qr
-  local textBlockW = textW("LON ", SMLSIZE) + textW("00.000000", SMLSIZE)
-  if qr then
-    local mods = qr.size + 2 * QR_QUIET
-    local m = math.max(1, math.floor(math.min(bottom - y, right - x - p - textBlockW) / mods))
-    local size = mods * m
-    local qx, qy = x, bottom - size
-    lcd.drawFilledRectangle(qx, qy, size, size, WHITE)
-    for _, r in ipairs(qr.runs) do
-      lcd.drawFilledRectangle(qx + (r[2] - 1 + QR_QUIET) * m, qy + (r[1] - 1 + QR_QUIET) * m,
-        r[3] * m, m, QR_DARK)
-    end
-    x, y = qx + size + p, qy + math.floor((size - 3 * fh) / 2)
-  else
-    y = bottom - 3 * fh
-  end
-  -- POSITION with live (or the age) beside it, then latitude and longitude with
-  -- LAT / LON labels, the values on one edge
-  local hx = x + textW("POSITION ", SMLSIZE)
-  dtext(x, y, "POSITION ", COLORS.muted, SMLSIZE)
-  if v.live then
-    dtext(hx, y, "live", COLORS.ok, SMLSIZE)
-  else   -- the age goes below the position when it does not fit beside the heading
-    local age = fmtAge(v.ageS or 0)
-    if hx + textW(age, SMLSIZE) <= right then dtext(hx, y, age, WARN_COL, SMLSIZE)
-    else dtext(x, y + 3 * fh, age, WARN_COL, SMLSIZE) end
-  end
-  local vx = x + math.max(textW("LAT ", SMLSIZE), textW("LON ", SMLSIZE))
-  dtext(x, y + fh, "LAT ", COLORS.muted, SMLSIZE)
-  dtext(vx, y + fh, string.format("%.5f", v.lat), COLORS.fg, SMLSIZE)
-  dtext(x, y + 2 * fh, "LON ", COLORS.muted, SMLSIZE)
-  dtext(vx, y + 2 * fh, string.format("%.5f", v.lon), COLORS.fg, SMLSIZE)
-end
-
-local function drawSearch(ctx)
-  local v = ctx.w and ctx.w.search
-  if not v then return end
-  local z = ctx.zone
-  local pad = math.max(2, math.floor(z.w / 120))
-  local top = HDR_H
-  local s = math.min(z.h - top, math.floor(z.w / 2))
-  -- Small zones (e.g. a layout zone before App mode) would give negative circle radii.
-  if s < 6 * fontH(SMLSIZE) then return end
-  drawMap(v, 0, top, s, pad)
-  lcd.drawFilledRectangle(s, top, 1, z.h - top, COLORS.rule or COLORS.track)
-  drawSearchInfo(ctx, v, s + 1, top, z.w - s - 1, z.h - top, pad)
-end
-
--- Text with its baseline at y.
--- A missing value ("--") is neutral: neither OK nor a warning colour; keep
--- holds col for a "--" that is itself a warning (unknown link mode).
-local function btext(x, y, text, col, font, keep)
-  if text == "--" and not keep then col = COLORS.fg end
-  dtext(x, y - math.floor(fontH(font) * BASELINE + 0.5), text, col, font)
-end
-
-local function rtext(right, y, text, col, font)
-  btext(right - textW(text, font), y, text, col, font)
-end
-
--- Accent square plus title.
--- dy: design offset from the top of the body (post-flight columns start lower).
-local function drawTitle(L, x, text, dy)
-  dy = dy or 0
-  local s = L.s(11)
-  lcd.drawFilledRectangle(x, L.y(21 + dy), s, s, COLORS.accent)
-  btext(x + s + L.s(8), L.y(31 + dy), text, COLORS.accent, L.f.title)
-end
-
--- Big value with unit and caption below; side block (label over value) right-aligned.
-local HERO_Y = 98   -- big value baseline (design y), clear of the title
--- Satellite bars on the big value's baseline: one per GPS-core threshold
--- (satsBarsMax, 5 without it), 8 to 32 design px high, filled up to satsBars.
-local function satBarsW(g, bw, bg) return (g.satsBarsMax or 5) * (bw + bg) - bg end
-local function drawSatBars(L, x, g, bw, bg, col)
-  local n = g.satsBarsMax or 5
-  for i = 1, n do
-    local hh = L.s(8 + math.floor(24 * (i - 1) / math.max(n - 1, 1) + 0.5))
-    lcd.drawFilledRectangle(x + (i - 1) * (bw + bg), L.y(HERO_Y) - hh, bw, hh, (i <= (g.satsBars or 0)) and col or COLORS.track)
-  end
-end
-local function drawHero(L, x, right, num, unit, numCol, cap, sideLabel, sideValue, sideCol, keepDash)
-  local base = L.y(HERO_Y)
-  if num == "--" and not keepDash then numCol = COLORS.fg end   -- the unit too
-  btext(x, base, num, numCol, L.f.hero, keepDash)
-  if unit then btext(x + textW(num, L.f.hero) + L.s(6), base, unit, numCol, L.f.unit) end
-  btext(x, L.y(HERO_Y + 29), cap, COLORS.muted, L.f.cap)
-  if sideLabel then
-    rtext(right, L.y(HERO_Y - 35), sideLabel, COLORS.muted, L.f.label)
-    rtext(right, base, sideValue, sideCol or COLORS.fg, L.f.side)
-  end
-end
-
--- Packet-rate caption and value: a "Full" mode moves into the caption ("MODE (Full)"
--- over "X100Hz"), so the value stays short beside the big number.
-local function modeParts(mode)
-  local base = mode and string.match(mode, "^(.-) Full$")
-  if base then return "MODE (Full)", base end
-  return "MODE", mode or "--"
-end
-
--- Label over value, rows from the given design y.
--- draw (optional) draws value itself: draw(L, x, baseline y, value).
-local function drawCell(L, x, row0, label, value, col, draw)
-  btext(x, L.y(row0 + 10), label, COLORS.muted, L.f.label)
-  if draw then draw(L, x, L.y(row0 + 36), value) return end
-  btext(x, L.y(row0 + 36), value, col or COLORS.fg, L.f.value)
-end
-
--- RSSI of both antennas, the inactive one grey. One value without a second antenna.
-local function drawRssi(L, x, y, l)
-  local col = smallCol(l.rssiLevel)
-  if not l.rss2 then btext(x, y, fmt("%d", l.rssi), col, L.f.value) return end
-  for i, v in ipairs({ l.rss1, l.rss2 }) do
-    local text = fmt("%d", v)
-    btext(x, y, text, (l.ant and l.ant ~= i) and COLORS.muted or col, L.f.value)
-    x = x + textW(text, L.f.value)
-    if i == 1 then btext(x, y, " / ", COLORS.fg, L.f.value); x = x + textW(" / ", L.f.value) end
-  end
-end
-
--- Rows on a 57 px pitch from y 249, so the battery's third row lines up with
--- the GPS row at the bottom (363) and the link starts with the battery.
-local GRID_TOP, GRID_PITCH = 249, 57
-
-local function drawGrid(L, x, w, cells)
-  local half = math.floor(w / 2)
-  for i, c in ipairs(cells) do
-    local row = math.floor((i - 1) / 2)
-    drawCell(L, x + ((i - 1) % 2) * half, GRID_TOP + GRID_PITCH * row, c[1], c[2], c[3], c[4])
-  end
-end
-
--- Bar filled to pct with threshold marks { pct, rgb } (below them is worse); by
--- (optional) its top in px.
-local function drawBar(L, x, w, pct, col, marks, by)
-  local bh, r = L.y(BAR.BOTTOM) - L.y(BAR.TOP), L.s(4)
-  by = by or L.y(BAR.TOP)
-  if BAR.drawStyled(L, x, by, w, bh, false, 1, pct, 100, col, col, marks) then return end
-  fillRounded(x, by, w, bh, r, COLORS.track)
-  local fw = math.floor(w * math.max(0, math.min(100, pct or 0)) / 100)
-  fillBar(x, by, fw, bh, r, col)
-  local t = L.s(4)
-  for _, m in ipairs(marks) do
-    lcd.drawFilledRectangle(x + math.floor(w * m[1] / 100), by - t, L.s(3), bh + 2 * t, rgb(m[2]))
-  end
-end
-
--- text cut to maxW with "..", keep (e.g. " #3") stays whole.
-local function cutText(text, keep, maxW, font)
-  if textW(text .. keep, font) <= maxW then return text .. keep end
-  while #text > 0 and textW(text .. ".." .. keep, font) > maxW do text = string.sub(text, 1, -2) end
-  return text .. ".." .. keep
-end
-
--- Pack name as a column title: the full name when it fits, else the one without
--- the manufacturer, cut with ".." if still too long; the number ("#3", "#1+2") whole.
-local function packTitle(L, w, name, short)
-  name = name or "--"
-  local maxW = w - L.s(19)
-  if textW(name, L.f.title) <= maxW then return name end
-  name = short or name
-  local num = string.match(name, " #[%d%+]+$") or ""
-  return cutText(string.sub(name, 1, #name - #num), num, maxW, L.f.title)
-end
-
--- Stage field (OK green, WARNING yellow, CRITICAL red) with its top at design y;
--- left-aligned at x, or right-aligned at x when right.
-local STAGE_FIELD_Y = 108   -- compass page: under the side value, right-aligned
-local function drawStage(L, x, right, stage, y)
-  local word = (stage == 2 and "CRITICAL") or (stage == 1 and "WARNING") or "OK"
-  local f, pad = L.f.stage, L.s(8)
-  local ww, wh = textW(word, f) + 2 * pad, fontH(f)
-  local wx, wy = right and x - ww or x, L.y(y)
-  fillRounded(wx, wy, ww, wh, L.s(4), STAGE_COL[stage] or COLORS.ok)
-  dtext(wx + pad, wy, word, (stage == 2) and WHITE or DARK_TEXT, f)
-end
-
-local function drawBattery(L, x, w, b, sideLabel, sideValue, sideCol)
-  local right = x + w
-  local stage = b.level or 0
-  local col = levelCol(stage)
-  local hot = smallCol(b.vLevel)   -- per-cell voltage against the chemistry
-  drawTitle(L, x, packTitle(L, w, b.name, b.nameShort))
-  drawHero(L, x, right, fmt("%d", b.pct), "%", col, "REMAINING",
-           sideValue and sideLabel, sideValue, sideCol)
-  if b.pct then drawStage(L, right, true, stage, STAGE_FIELD_Y) end
-  drawBar(L, x, w, b.pct, col, { { b.warn, WARN_RGB }, { b.crit, CRIT_RGB } })
-  drawGrid(L, x, w, {
-    { "PACK", fmt("%.1f V", b.volt), hot },
-    { "PER CELL", fmt("%.2f V", b.cell), hot },
-    { "LEFT", fmtMah(b.left), smallCol(b.level) },
-    { "USED", fmtMah(b.used) },
-    { "CURRENT", fmtAmps(b.amps) },   -- capacity is in the title
-  })
-end
-
--- Warning sign: triangle h px high centred on cx from top, "!" in inner.
-local function drawWarnSign(cx, top, h, col, inner)
-  local hw = math.floor(h * 0.6)
-  fillTri(cx - hw, top + h, cx + hw, top + h, cx, top, col)
-  local bw = math.max(2, math.floor(h * 0.12))
-  lcd.drawFilledRectangle(cx - math.floor(bw / 2), top + math.floor(h * 0.35), bw, math.floor(h * 0.33), inner)
-  lcd.drawFilledRectangle(cx - math.floor(bw / 2), top + math.floor(h * 0.76), bw, bw, inner)
-end
-
--- Battery column while armed without a chosen pack: no % and no warnings, so
--- a yellow notice instead of an empty column.
-local function drawNoPack(L, x, w)
-  local s, cx = L.s(11), x + math.floor(w / 2)
-  lcd.drawFilledRectangle(x, L.y(21), s, s, WARN_COL)
-  btext(x + s + L.s(8), L.y(31), "NO PACK", WARN_COL, L.f.title)
-  drawWarnSign(cx, L.y(80), L.s(80), WARN_COL, DARK_TEXT)
-  local f = MIDSIZE
-  if textW("NO BATTERY", f) > w then f = L.f.value end
-  for i, t in ipairs({ "NO BATTERY", "SELECTED" }) do
-    btext(cx - math.floor(textW(t, f) / 2), L.y(225 + (i - 1) * 40), t, WARN_COL, f)
-  end
-  -- one line, or two where the column is narrow (horizon page)
-  local fv = L.f.value
-  local lines = (textW("No battery warnings", fv) <= w) and { "No battery warnings" } or { "No battery", "warnings" }
-  for i, t in ipairs(lines) do
-    btext(cx - math.floor(textW(t, fv) / 2), L.y(315 + (i - 1) * 32), t, COLORS.fg, fv)
-  end
-end
-
--- TX power label with the link core's DYN / MAX tag (dynamic power below the
--- maximum / at it or fixed); none while the module did not answer.
-local function txLabel(l)
-  return l.pwrTag and ("TX POWER (" .. l.pwrTag .. ")") or "TX POWER"
-end
-
--- Lightened end of the range bar: the stage colour mixed with the track, drawn
--- opaque so it can have round corners (translucent circles would overlap).
-local RESERVE_TRACK = 0.6   -- share of the track in the mix
-local STAGE_RGB = { [1] = WARN_RGB, [2] = CRIT_RGB }
-local function reserveColor(stage)
-  return mixRGB(STAGE_RGB[stage] or COLORS.rgb.ok, COLORS.rgb.track, RESERVE_TRACK)
-end
-
-local function drawLink(L, x, w, l, linkUp)
-  local right = x + w
-  local col = STAGE_COL[l.stage] or COLORS.ok
-  drawTitle(L, x, l.modLine)
-  -- Heartbeat top right, centred on the title square, while packets arrive.
-  if linkUp then drawHeartbeat(right - HEARTBEAT_R, L.y(21) + math.floor(L.s(11) / 2)) end
-  -- A mode without a sensitivity limit is a warning in the link core (as in
-  -- link-sentinel's widget): "--" in the stage colour and a full bar.
-  local unknown = l.sensLimit == 0
-  local modeCap, modeVal = modeParts(l.mode)
-  drawHero(L, x, right, fmt("%d", l.range), "%", col, "RANGELIMIT", modeCap, modeVal, nil, unknown)
-
-  -- Range bar: fills towards the limit. With dynamic TX
-  -- power below the maximum the end the bar would lose at full power is lightened.
-  local by, bh, r = L.y(BAR.TOP), L.y(BAR.BOTTOM) - L.y(BAR.TOP), L.s(4)
-  local pct = unknown and 100 or math.max(0, math.min(100, l.range or 0))
-  local solid = (l.reserve and not unknown) and math.max(0, pct - l.reserve) or pct
-  -- zone above the stage 1 limit
-  if not BAR.drawStyled(L, x, by, w, bh, false, 1, pct, solid, col, reserveColor(l.stage),
-                        { { not unknown and l.warn, WARN_RGB } }, true) then
-    fillRounded(x, by, w, bh, r, COLORS.track)
-    local fw, sw = math.floor(w * pct / 100), math.floor(w * solid / 100)
-    -- lightened end under the solid part, which is squared off where it ends
-    if fw > sw then fillBar(x, by, fw, bh, r, reserveColor(l.stage)) end
-    if sw > 0 then
-      if fillBar(x, by, sw, bh, r, col) and fw > sw then lcd.drawFilledRectangle(x + sw - r, by, r, bh, col) end
-    end
-    if l.warn and not unknown then   -- stage 1 mark as on the battery bar
-      local t = L.s(4)
-      lcd.drawFilledRectangle(x + math.floor(w * l.warn / 100), by - t, L.s(3), bh + 2 * t, WARN_COL)
-    end
-  end
-  drawStage(L, right, true, l.stage, STAGE_FIELD_Y)
-
-  drawGrid(L, x, w, {
-    { "LQ", fmt("%d %%", l.lq), smallCol(l.lqStage) },
-    { "RSSI dBm", l, nil, drawRssi },
-    { "RSNR", fmt("%d dB", l.rsnr) },
-    { txLabel(l), fmt("%d mW", l.tpwr) },
-  })
-end
-
--- Compass from GPS Homer's compass.lua (the same drawing on both widgets):
--- Nose up or North up by the Compass option; none without the file.
-local NORTH_UP = false
--- kind from compass.label: "ring" (before home), "house" (on the home point) or
--- "arrow"; course and rel smoothed like on GPS Homer.
-local function compassR(L) return math.floor(70 * L.k * 0.8 + 0.5) end   -- design: 200 unit compass drawn at 160 px
-local function drawCompass(L, cx, cy, g, kind, course, rel)
-  local R = compassR(L)
-  local col = { track = COLORS.rule or COLORS.track, fg = COLORS.fg, muted = COLORS.muted, face = COLORS.face }
-  if kind ~= "arrow" then
-    compass.ring(cx, cy, R, NORTH_UP and 0 or -(course or 0), nil, false, NORTH_UP, col)
-    if kind == "house" then compass.house(cx, cy, math.floor(R * 0.55), COLORS.fg, COLORS.track) end
-    return
-  end
-  compass.draw(cx, cy, R, { course = course, rel = rel, bearing = g.bearing }, NORTH_UP, false, col)
-end
-
--- Satellites as the big value, the bars on the right (stages as GPS Homer).
-local function drawSats(L, x, right, g)
-  local satCol = levelCol(g.satsLevel)
-  drawHero(L, x, right, fmt("%d", g.sats), nil, satCol, "SATS")
-  local bw, bg = L.s(8), L.s(3)
-  drawSatBars(L, right - satBarsW(g, bw, bg), g, bw, bg, satCol)
-end
-
-local function drawGps(L, x, w, g, alert, ctx)
-  local right = x + w
-  drawTitle(L, x, "GPS")
-  drawSats(L, x, right, g)
-
-  -- Compass and the line under it as on GPS Homer (shared compass.lua): what to
-  -- show and the text; course and rel smoothed per widget.
-  if compass then
-    local sm = ctx.smooth or {}
-    ctx.smooth = sm
-    sm.course = compass.smooth(sm.course, g.course)
-    sm.rel    = compass.smooth(sm.rel, g.rel)
-    local kind, lb = compass.label({ gpsState = g.gpsState, noHome = g.noHome, atHome = g.atHome, alert = alert,
-                                     courseValid = g.courseValid, estimated = g.estimated, rel = sm.rel,
-                                     sector = g.sector, bearing = g.bearing },
-                                   { ahead = g.ahead or 15, behind = g.behind or 165 })
-    -- the letters keep their size on small screens: the line moves down to stay clear of the S
-    local cx, cy = x + math.floor(w / 2), L.y(208)
-    local sBottom = cy + compass.letterRadius(compassR(L)) + math.ceil(fontH(SMLSIZE) / 2)
-    local base = math.max(L.y(308), sBottom + math.max(3, L.s(6)) + math.floor(fontH(L.f.value) * BASELINE + 0.5))
-    drawCompass(L, cx, cy, g, kind, sm.course, sm.rel)
-    local col = (lb.col == "warn" and WARN_COL) or (lb.col == "crit" and CRIT_COL)
-                or (lb.col == "muted" and COLORS.muted) or COLORS.fg
-    if lb.cap then
-      local gap = L.s(6)
-      local lw = textW(lb.cap, L.f.label) + gap + textW(lb.text, L.f.value)
-      local lx = cx - math.floor(lw / 2)
-      btext(lx, base, lb.cap, COLORS.muted, L.f.label)
-      btext(lx + textW(lb.cap, L.f.label) + gap, base, lb.text, col, L.f.value)
+  -- Draws the bar in a style other than Solid and returns true; false for Solid,
+  -- which the caller draws. inner: side of a vertical bar facing the page (1 right,
+  -- -1 left); the other arguments as BAR.drawSegments.
+  function BAR.drawStyled(L, x, y, w, h, vertical, inner, pct, solid, col, resCol, marks, high)
+    if BAR.style == "segments" then
+      BAR.drawSegments(x, y, w, h, vertical, L.s(3), pct, solid, col, resCol, marks, high)
+    elseif BAR.style == "zones" then
+      BAR.drawZones(L, x, y, w, h, vertical, inner, pct, solid, col, resCol, marks, high)
     else
-      local t = (textW(lb.text, L.f.value) <= w) and lb.text or lb.short
-      btext(cx - math.floor(textW(t, L.f.value) / 2), base, t, col, L.f.value)
+      return false
     end
-  end
-
-  local half = math.floor(w / 2)
-  drawCell(L, x, GRID_TOP + 2 * GRID_PITCH, "ALT", fmt("%d " .. U.len, g.alt), STAGE_COL[g.altLevel])
-  drawCell(L, x + half, GRID_TOP + 2 * GRID_PITCH, "DIST", fmt("%d " .. U.len, g.dist and g.dist * U.f), STAGE_COL[g.distLevel])
-end
-
--- Column lines from top (default: under the header) down to bottom. All three
--- modules on: GPS narrower in the middle, battery and link share the rest; a
--- module switched off frees its column and the others share the width equally.
--- Returns x, w of battery (1, 2), GPS (3, 4) and link (5, 6), nil when off.
-local COL_MODULES = { "lipo", "gps", "link" }
-local function columns(L, z, on, bottom, top)
-  top = top or HDR_H
-  on = on or {}
-  local shown = {}
-  for i, k in ipairs(COL_MODULES) do if on[k] ~= false then shown[#shown + 1] = i end end
-  local n = #shown
-  local edges = { 0 }
-  if n == 3 then
-    local sideW = math.floor((z.w - L.x(GPS_W)) / 2)
-    edges = { 0, sideW, z.w - sideW }
-  else
-    for j = 2, n do edges[j] = math.floor((j - 1) * z.w / n) end
-  end
-  edges[n + 1] = z.w
-  local pad, c = L.x(18), {}
-  for j, i in ipairs(shown) do
-    local x0, x1 = edges[j], edges[j + 1]
-    if j > 1 then lcd.drawFilledRectangle(x0, top, 1, bottom - top, COLORS.rule or COLORS.track) end
-    c[2 * i - 1], c[2 * i] = x0 + pad, x1 - x0 - 2 * pad
-  end
-  return c
-end
-
--- Other page styles are files of their own beside this one
--- (/WIDGETS/WINGMAN/<name>.lua), loaded when first shown and dropped when another
--- one is chosen. Each returns function(K), K the helpers and constants it draws
--- with, and from it its pages (flight, pre). nil for the built-in style and when
--- the file is missing or fails. VIEW.more: helpers defined further down.
-local VIEW = { files = { horizon = true, tiles = true } }
-local function loadView(name)
-  if not VIEW.files[name] then name = nil end
-  if VIEW.name ~= name then
-    VIEW.name, VIEW.kit, VIEW.pages = name, nil, nil
-    local chunk = name and loadScript("/WIDGETS/WINGMAN/" .. name .. ".lua")
-    local ok, make = pcall(chunk)
-    if ok and type(make) == "function" then
-      VIEW.kit = {
-        core = core, cutText = cutText, mixRGB = mixRGB, DARK_TEXT = DARK_TEXT, CAP_TOP = CAP_TOP, CAP_H = CAP_H,
-        compass = compass, textW = textW, fontH = fontH, dtext = dtext, btext = btext, rtext = rtext,
-        fmt = fmt, fmtMah = fmtMah, fmtAmps = fmtAmps, fmtTimer = fmtTimer, distText = distText,
-        fillRounded = fillRounded, fillTri = fillTri, drawHeartbeat = drawHeartbeat,
-        WARN_COL = WARN_COL, CRIT_COL = CRIT_COL, WARN_RGB = WARN_RGB, CRIT_RGB = CRIT_RGB, STAGE_COL = STAGE_COL,
-        HERO_Y = HERO_Y, BASELINE = BASELINE, HEARTBEAT_R = HEARTBEAT_R, BAR = BAR,
-        levelCol = levelCol, smallCol = smallCol, reserveColor = reserveColor,
-        drawTitle = drawTitle, packTitle = packTitle, drawStage = drawStage,
-        drawNoPack = drawNoPack, drawWarnSign = drawWarnSign,
-        modeParts = modeParts, txLabel = txLabel, satBarsW = satBarsW, drawSatBars = drawSatBars,
-      }
-      for k, f in pairs(VIEW.more or {}) do VIEW.kit[k] = f end
-      ok, VIEW.pages = pcall(make, VIEW.kit)
-      if not ok or type(VIEW.pages) ~= "table" then VIEW.pages = nil end
-    end
-  end
-  if VIEW.pages then VIEW.kit.COLORS, VIEW.kit.U = COLORS, U end   -- set per refresh
-  return VIEW.pages
-end
-
-local drawPackList   -- pack selection in the battery column, with the preflight page below
-
-local function drawFlight(ctx)
-  local v = ctx.w and ctx.w.flight
-  if not v then return end
-  local z = ctx.zone
-  if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
-  local L = flightLayout(z)
-  local view = loadView(ctx.w.gpsView)
-  if view and view.flight and view.flight(ctx, L, z, v) ~= false then return end   -- false: not without GPS
-  local c = columns(L, z, ctx.w.on, z.h)
-  if v.batt and c[1] then
-    -- Side value chosen in the settings tool: Timer 1 (none while off) or Lipo Nanny's time left.
-    if ctx.w.flightTime == "timeleft" then
-      drawBattery(L, c[1], c[2], v.batt, "TIME LEFT", v.batt.timeLeft)
-    else
-      drawBattery(L, c[1], c[2], v.batt, "TIMER", ctx.w.timerS and fmtTimer(ctx.w.timerS), smallCol(ctx.w.timerLevel))
-    end
-  elseif v.packSel and c[1] then   -- disarmed again without a pack
-    drawPackList(L, c[1], c[2], v.packSel, ctx)
-  elseif v.noPack and c[1] then
-    drawNoPack(L, c[1], c[2])
-  end
-  if not (v.packSel and c[1]) then ctx.marqueeRow = nil end   -- next selection starts its marquee anew
-  if v.gps and c[3] then drawGps(L, c[3], c[4], v.gps, ctx.w.alert, ctx) end
-  if v.link and c[5] then drawLink(L, c[5], c[6], v.link, ctx.w.linkUp) end
-end
-
--- ---------------------------------------------------------------------------
--- Preflight page: the flight page's columns, 300 of 418 design px high, each
--- with a status line at the bottom; below a strip with the ready field (GO /
--- CHECK), the line next to it and the versions. Statuses come from the core.
--- ---------------------------------------------------------------------------
-local KEPT, secsLeft, countdownW, drawCountdown, drawPre, packMarquee
-do
-  local PRE_COLS_H = 300
-  local STATUS_Y   = 282   -- status line baseline (design y)
-  local PACK_TOP, PACK_ROW_H = 50, 36
-  local READY_W, READY_H = 190, 76
-  local CONFIRM_FILL_OPACITY = 8   -- confirm hold bar behind the selected pack
-
-  -- Dot plus status text in its level colour.
-  local function drawStatus(L, x, st)
-    if not st then return end
-    local col, font = levelCol(st.level), L.f.value
-    local fh, d = fontH(font), L.s(10)
-    local base = L.y(STATUS_Y)
-    local cy = base - math.floor(fh * (BASELINE - CAP_TOP - CAP_H / 2) + 0.5)
-    lcd.drawFilledCircle(x + math.floor(d / 2), cy, math.floor(d / 2), col)
-    btext(x + d + L.s(8), base, st.text, col, font)
-  end
-
-  -- Bar and cells spread with equal gaps between the big value's caption and the
-  -- status line: bar top, cell label baseline and label-to-value pitch in px.
-  local function preRows(L)
-    local top = L.y(HERO_Y + 29)
-    local bottom = L.y(STATUS_Y) - math.floor(fontH(L.f.value) * (BASELINE - CAP_TOP) + 0.5)
-    local bh = L.y(BAR.BOTTOM) - L.y(BAR.TOP)
-    local capH = math.floor(fontH(L.f.label) * CAP_H + 0.5)
-    local pitch = L.y(36) - L.y(10)   -- label to value baseline, as drawCell
-    local gap = math.floor((bottom - top - bh - capH - pitch) / 3)
-    return top + gap, top + 2 * gap + bh + capH, pitch
-  end
-
-  -- Two cells { label, value, col, draw } (as drawCell) on the preflight cell row.
-  local function drawPreCells(L, x, w, cells)
-    local _, base, pitch = preRows(L)
-    for i, c in ipairs(cells) do
-      local cx = x + (i - 1) * math.floor(w / 2)
-      btext(cx, base, c[1], COLORS.muted, L.f.label)
-      if c[4] then c[4](L, cx, base + pitch, c[2]) else btext(cx, base + pitch, c[2], c[3] or COLORS.fg, L.f.value) end
-    end
-  end
-
-  local function drawPreBattery(L, x, w, b, st)
-    local col = levelCol(st.batt.level)
-    drawTitle(L, x, packTitle(L, w, b.name, b.nameShort))
-    local small = smallCol(b.level)
-    -- PER CELL and PACK by the cell voltage as on the flight page; bar, cells and status by the rest
-    drawHero(L, x, x + w, fmt("%.2f", b.cell), "V", levelCol(b.vLevel), "PER CELL", "PACK", fmt("%.1f V", b.volt), smallCol(b.vLevel))
-    drawBar(L, x, w, b.pct, col, { { b.warn, WARN_RGB }, { b.crit, CRIT_RGB } }, preRows(L))
-    drawPreCells(L, x, w, { { "REMAINING", fmt("%d %%", b.pct), small }, { "LEFT", fmtMah(b.left), small } })
-    drawStatus(L, x, st.batt)
-  end
-
-  -- Marquee as in LiPo Nanny's selection popup: a name too long for its row
-  -- scrolls by one character per MARQUEE_STEP, pausing MARQUEE_PAUSE steps at the
-  -- start and the end. Whole characters, because a widget can't clip text.
-  local MARQUEE_STEP  = 30   -- 0.3 s (getTime units)
-  local MARQUEE_PAUSE = 3
-
-  -- True for a UTF-8 continuation byte (never the start of a character).
-  local function isContByte(s, i)
-    local b = string.byte(s, i)
-    return b ~= nil and b >= 128 and b < 192
-  end
-
-  -- Longest part of s from byte first on that fits maxW, never ending inside a
-  -- multi-byte character. Binary search: ~log2(#s) measurements.
-  local function fitFrom(s, first, maxW, font)
-    local lo, hi = first - 1, #s
-    if textW(string.sub(s, first), font) <= maxW then return string.sub(s, first) end
-    while hi - lo > 1 do
-      local mid = math.floor((lo + hi) / 2)
-      if textW(string.sub(s, first, mid), font) <= maxW then lo = mid else hi = mid end
-    end
-    while lo >= first and isContByte(s, lo + 1) do lo = lo - 1 end
-    return string.sub(s, first, lo)
-  end
-
-  -- Scroll steps until the end of name fits maxW (0: the whole name fits), one
-  -- per byte: a multi-byte character just holds its place one step longer.
-  local function marqueeSteps(name, maxW, font)
-    if textW(name, font) <= maxW then return 0 end
-    local lo, hi = 1, #name
-    while lo < hi do
-      local mid = math.floor((lo + hi) / 2)
-      if textW(string.sub(name, mid), font) <= maxW then hi = mid else lo = mid + 1 end
-    end
-    return lo - 1
-  end
-
-  -- First byte shown at time t: one step per MARQUEE_STEP, MARQUEE_PAUSE steps
-  -- at the start and the end, never inside a multi-byte character.
-  local function marqueeFirst(name, t, steps)
-    local pos = math.floor(t / MARQUEE_STEP) % (steps + 2 * MARQUEE_PAUSE) - MARQUEE_PAUSE
-    local first = math.max(0, math.min(steps, pos)) + 1
-    while isContByte(name, first) do first = first + 1 end
-    return first
-  end
-
-  -- The part of name to show at time t (getTime units since the row got the cursor).
-  local function marqueeText(name, maxW, t, font)
-    local steps = marqueeSteps(name, maxW, font)
-    if steps == 0 then return name end
-    return fitFrom(name, marqueeFirst(name, t, steps), maxW, font)
-  end
-  packMarquee = marqueeText
-
-  -- KEPT.marquee and KEPT.cut: as marqueeText and cutText, but each text measured
-  -- once per width and font (the switch page draws many texts every frame); the
-  -- memo starts over at KEPT.max texts. Measuring is spread over frames: at most
-  -- KEPT.left new measurements per frame (set by the caller), the next marquee
-  -- step measured ahead; past that nil (KEPT.missed) or the last marquee step.
-  KEPT = { memo = {}, n = 0, max = 400, left = 0 }
-  -- A new memo slot for key when this frame may still measure, else nil.
-  local function keptSlot(key)
-    if KEPT.left <= 0 then KEPT.missed = true; return false end
-    if KEPT.n >= KEPT.max then KEPT.memo, KEPT.n = {}, 0 end
-    KEPT.n, KEPT.left = KEPT.n + 1, KEPT.left - 1
     return true
   end
-  function KEPT.marquee(name, maxW, t, font, key)   -- key: as built here, when the caller keeps it
-    key = key or (font .. "|" .. maxW .. "|" .. name)
-    local m = KEPT.memo[key]
-    if not m then
-      if not keptSlot(key) then return nil end
-      m = { steps = marqueeSteps(name, maxW, font) }
-      KEPT.memo[key] = m
+
+  -- Zones style: the bar (lightened end from solid % on) and beside it, towards the
+  -- page, a strip with each mark's zone in full colour and a pointer at pct.
+  function BAR.drawZones(L, x, y, w, h, vertical, inner, pct, solid, col, resCol, marks, high)
+    local st, g, r = math.max(2, L.s(6)), math.max(1, L.s(4)), L.s(4)
+    local len = vertical and h or w
+    local bt = (vertical and w or h) - st - g   -- bar thickness
+    local fl = math.floor(len * math.max(0, math.min(100, pct or 0)) / 100)
+    local sl = math.min(fl, math.floor(len * math.max(0, math.min(100, solid)) / 100))
+    local sx, sy, sw, sh = x, y + bt + g, w, st   -- strip
+    if vertical then
+      local bx = (inner < 0) and x + st + g or x
+      sx, sy, sw, sh = (inner < 0) and x or x + bt + g, y, st, h
+      fillRounded(bx, y, bt, h, r, COLORS.track)
+      for i = (fl > sl) and 1 or 2, 2 do
+        local l, c = (i == 1) and fl or sl, (i == 1) and resCol or col
+        if l >= 2 * r then fillRounded(bx, y + h - l, bt, l, r, c)
+        elseif l > 0 then lcd.drawFilledRectangle(bx + r, y + h - l, bt - 2 * r, l, c) end
+      end
+    else
+      fillRounded(x, y, w, bt, r, COLORS.track)
+      if fl > sl then fillBar(x, y, fl, bt, r, resCol) end
+      if sl > 0 and fillBar(x, y, sl, bt, r, col) and fl > sl then lcd.drawFilledRectangle(x + sl - r, y, r, bt, col) end
     end
-    if m.steps == 0 then return name end
-    local step = math.floor(t / MARQUEE_STEP)
-    if m.at == step then return m.last end
-    local first = marqueeFirst(name, t, m.steps)
-    local part = m[first]
-    if not part then
-      if KEPT.left <= 0 then KEPT.missed = KEPT.missed or not m.last; return m.last end
-      part, KEPT.left = fitFrom(name, first, maxW, font), KEPT.left - 1
-      m[first] = part
+    -- A mark's zone runs to the next mark (low: from below it to it, high: from it up).
+    local sr = math.floor((st - 1) / 2)   -- strip ends rounded, zones squared where they meet
+    fillRounded(sx, sy, sw, sh, sr, COLORS.track)
+    for _, m in ipairs(marks) do
+      local p = m[1]
+      if p then
+        local a, b = high and p or 0, high and 100 or p
+        for _, o in ipairs(marks) do
+          local q = o[1]
+          if q and high and q > p and q < b then b = q end
+          if q and not high and q < p and q > a then a = q end
+        end
+        local pa, pb, c = math.floor(len * a / 100), math.floor(len * math.min(100, b) / 100), rgb(m[2])
+        if pb - pa < 2 * sr then
+          if vertical then lcd.drawFilledRectangle(sx, sy + h - pb, sw, pb - pa, c)
+          else lcd.drawFilledRectangle(sx + pa, sy, pb - pa, sh, c) end
+        elseif vertical then
+          local zy = sy + h - pb
+          fillRounded(sx, zy, sw, pb - pa, sr, c)
+          if pb < len then lcd.drawFilledRectangle(sx, zy, sw, sr, c) end
+          if pa > 0 then lcd.drawFilledRectangle(sx, zy + pb - pa - sr, sw, sr, c) end
+        else
+          fillRounded(sx + pa, sy, pb - pa, sh, sr, c)
+          if pa > 0 then lcd.drawFilledRectangle(sx + pa, sy, sr, sh, c) end
+          if pb < len then lcd.drawFilledRectangle(sx + pb - sr, sy, sr, sh, c) end
+        end
+      end
     end
-    m.last, m.at = part, step
-    if m.ahead ~= first and KEPT.left > 0 then   -- once per step: the next one
-      local nxt = marqueeFirst(name, t + MARQUEE_STEP, m.steps)
-      if not m[nxt] then m[nxt], KEPT.left = fitFrom(name, nxt, maxW, font), KEPT.left - 1 end
-      m.ahead = first
+    if not pct then return end
+    local tri, ps, pd, pg = lcd.drawFilledTriangle or lcd.drawTriangle, math.max(3, L.s(6)), math.max(4, L.s(8)), L.s(2)
+    if vertical then
+      local py, tx = y + h - fl, (inner < 0) and sx - pg or sx + sw + pg
+      local bx = (inner < 0) and tx - pd or tx + pd
+      tri(tx, py, bx, py - ps, bx, py + ps, COLORS.fg)
+    else
+      local px, ty = x + fl, sy + sh + pg
+      tri(px, ty, px - ps, ty + pd, px + ps, ty + pd, COLORS.fg)
     end
-    return part
   end
-  function KEPT.cut(text, maxW, font)
-    local key = "cut|" .. font .. "|" .. maxW .. "|" .. text
-    local c = KEPT.memo[key]
-    if not c then
-      if not keptSlot(key) then return nil end
-      c = cutText(text, "", maxW, font)
-      KEPT.memo[key] = c
+
+  -- Segmented bar over x, y, w, h (vertical: filled from the bottom), gap px between
+  -- blocks: lit up to pct in col, from solid % on in resCol (the lightened end; 100: none).
+  -- marks { pct, rgb }: an unlit block whose middle is below a mark (above with high)
+  -- takes the nearest such mark's zone colour.
+  function BAR.drawSegments(x, y, w, h, vertical, gap, pct, solid, col, resCol, marks, high)
+    local len, n = vertical and h or w, BAR.N
+    local step = 100 / n
+    for i = 0, n - 1 do
+      local a = math.floor(i * (len + gap) / n)
+      local b = math.floor((i + 1) * (len + gap) / n) - gap
+      local lo, c = i * step, COLORS.track
+      if (pct or 0) > lo then
+        c = (lo >= solid) and resCol or col
+      else
+        local mid, zone, best = lo + step / 2, nil, nil
+        for _, m in ipairs(marks) do
+          local p = m[1]
+          if p and ((high and mid >= p) or (not high and mid < p))
+             and (not best or (high and p > best) or (not high and p < best)) then zone, best = m[2], p end
+        end
+        if zone then c = mixRGB(zone, COLORS.rgb.track, BAR.ZONE_TRACK) end
+      end
+      if vertical then lcd.drawFilledRectangle(x, y + h - b, w, b - a, c)
+      else lcd.drawFilledRectangle(x + a, y, b - a, h, c) end
+    end
+  end
+  local FONTS_LRG = { hero = DBLSIZE, unit = MIDSIZE, cap = SMLSIZE, label = TINSIZE or SMLSIZE,
+                      value = 0, side = MIDSIZE, title = SMLSIZE, stage = BOLD, ready = DBLSIZE }
+  local FONTS_STD = { hero = DBLSIZE, unit = 0, cap = SMLSIZE, label = TINSIZE or SMLSIZE,
+                      value = SMLSIZE, side = 0, title = SMLSIZE, stage = SMLSIZE, ready = MIDSIZE }
+  local STAGE_COL = { [1] = WARN_COL, [2] = CRIT_COL }
+  -- Colour from a core's level (0 ok, 1 warning, 2 critical): big values and
+  -- status green, yellow or red; small values text colour, yellow or red.
+  local function levelCol(lvl) return (lvl == nil) and COLORS.fg or STAGE_COL[lvl] or COLORS.ok end   -- no level: neutral
+  local function smallCol(lvl) return STAGE_COL[lvl] or COLORS.fg end
+
+  -- Layout context: x from the 800 px design, y from the 418 px body, sizes by the smaller factor.
+  function flightLayout(z)
+    local kx, ky = z.w / 800, (z.h - HDR_H) / BODY_H
+    local L = { kx = kx, ky = ky, k = math.min(kx, ky), top = HDR_H,
+                f = (z.w >= 700) and FONTS_LRG or FONTS_STD }
+    function L.x(v) return math.floor(v * kx + 0.5) end
+    function L.y(v) return HDR_H + math.floor(v * ky + 0.5) end
+    function L.s(v) return math.max(1, math.floor(v * L.k + 0.5)) end
+    return L
+  end
+
+  -- Speaker glyph h px high, left edge x, centred on cy; accent while lit (a finder beep),
+  -- struck through when muted. The sizes per h are kept (the switch page draws many).
+  do
+    local geo = {}
+    function drawSpeaker(x, cy, h, lit, muted, ops)
+      local col = lit and COLORS.accent or COLORS.muted
+      local rect = ops and rec(ops, lcd.drawFilledRectangle) or lcd.drawFilledRectangle
+      local g = geo[h]
+      if not g then
+        g = { math.max(2, math.floor(h * 0.25)), math.max(2, math.floor(h * 0.2)), math.max(3, math.floor(h * 0.45)), math.floor(h * 0.45) }
+        geo[h] = g
+      end
+      local bw, bt, cw, ch = g[1], g[2], g[3], g[4]
+      rect(x, cy - bt, bw, 2 * bt, col)
+      fillTri(x + bw, cy - bt, x + bw + cw, cy - ch, x + bw + cw, cy + ch, col, ops)
+      fillTri(x + bw, cy - bt, x + bw + cw, cy + ch, x + bw, cy + bt, col, ops)
+      if muted then thickLine(x - 1, cy + ch, x + bw + cw, cy - ch, COLORS.fg) end
+    end
+  end
+
+  -- Finder strength 0..1 as 20 segments over w.
+  local FINDER_SEGS = 20
+  local function drawSegBar(x, y, w, h, frac)
+    local gap = math.max(1, math.floor(h / 2))
+    local seg = (w - (FINDER_SEGS - 1) * gap) / FINDER_SEGS
+    local n = math.floor(frac * FINDER_SEGS + 0.5)
+    for i = 0, FINDER_SEGS - 1 do
+      local sx = x + math.floor(i * (seg + gap))
+      lcd.drawFilledRectangle(sx, y, math.max(1, math.floor(seg)), h, i < n and COLORS.accent or COLORS.track)
+    end
+  end
+
+  -- Search page (right panel and the page itself); after flightLayout for the title.
+  local function drawSearchInfo(ctx, v, x0, y0, pw, ph, pad)
+    local p = 2 * pad
+    local x, y, right, bottom = x0 + p, y0 + p, x0 + pw - p, y0 + ph - p
+    local fh = fontH(SMLSIZE)
+
+    -- Bottom row, always reserved: the two aileron holds (mute left, close right).
+    local top = drawStickHint(ctx.zone, { left = ctx.w.finderMuted and "Sound on" or "Mute", right = "Close",
+                              hold = ctx.w.searchHold, stick = ctx.w.stick, armed = ctx.w.closeArmed, cx = x0 + math.floor(pw / 2) })
+    bottom = math.min(bottom - fh, top) - p
+
+    -- Title with the accent square of the column titles, bold like Lipo Nanny's
+    -- SELECT PACK; LINK LOST tag while the position is not live.
+    local L  = flightLayout(ctx.zone)
+    local th = fontH(BOLD)
+    local sq = L.s(11)
+    lcd.drawFilledRectangle(x, y + math.floor((th - sq) / 2), sq, sq, COLORS.accent)
+    dtext(x + sq + L.s(8), y, "SEARCH MODEL", COLORS.accent, BOLD)
+    if not v.live then
+      local tw = textW("LINK LOST", SMLSIZE) + 2 * p
+      local ty = y + math.floor((th - fh) / 2)
+      fillRounded(right - tw, ty, tw, fh, FIELD_R, CRIT_COL)
+      dtext(right - math.floor(tw / 2), ty, "LINK LOST", WHITE, SMLSIZE + CENTER)
+    end
+    y = y + th + p
+
+    -- Distance from home, direction home -> model on the same row.
+    -- 800 px: DBLSIZE distance, MIDSIZE unit and direction; smaller screens one step
+    -- below each, so the signal line still fits above the QR code
+    local wide = ctx.zone.w >= 700
+    local big, dirF = wide and DBLSIZE or MIDSIZE, wide and MIDSIZE or 0
+    local bh, dh = fontH(big), fontH(dirF)
+    -- Signal, altitude and sats as one line with the finder bar below; where that
+    -- would leave too little room for the QR code, only the signal as a column
+    -- beside the distance.
+    local barH = math.max(3, math.floor(fh / 4))
+    local lineMode = bottom - (y + fh + bh + p + fh + p + barH + p) >= 3 * 33
+    -- Finder signal in dBm; without it the radio's link value in %.
+    local sigNum = v.signal and tostring(v.signal) or ((v.live and ctx.w.rssi) and string.format("%d%%", ctx.w.rssi) or "--")
+    local sigUnit = v.signal and "dBm" or ""
+    -- speaker lit 150 ms after a beep, at most half the gap so fast beeps still blink
+    local lit = not v.muted and v.beepAt and getTime() - v.beepAt < math.min(15, (v.beepGap or 30) / 2)
+
+    dtext(x, y, "FROM HOME", COLORS.muted, SMLSIZE)
+    local num, unit = fmtDist(v.distM)
+    local deg = string.format("%d\194\176", math.floor(v.bearing + 0.5) % 360)
+    local sec = v.sector .. " "
+    local cr = math.floor(dh / 2)
+    local dx = right - textW(deg, dirF) - textW(sec, dirF)
+    local gx = dx - pad - cr
+    if not lineMode then
+      -- centred in the gap between the distance and the direction; left out when
+      -- a long distance and direction leave no room
+      local left = math.max(x + textW("FROM HOME", SMLSIZE), x + textW(num, big) + pad + textW(unit, dirF)) + p
+      local room = gx - cr - p - left
+      local function colW(f) return math.max(textW("SIGNAL", SMLSIZE) + pad + fh, textW(sigNum, f) + pad + textW(sigUnit, dirF)) end
+      local nf = (colW(big) <= room) and big or dirF
+      if colW(nf) <= room then
+        local cx = left + math.floor((room - colW(nf)) / 2)
+        dtext(cx, y, "SIGNAL", COLORS.muted, SMLSIZE)
+        if v.signal then drawSpeaker(cx + textW("SIGNAL", SMLSIZE) + pad, y + math.floor(fh / 2), fh, lit, v.muted) end
+        local ny = y + fh + math.floor((bh - fontH(nf)) / 2)
+        dtext(cx, ny, sigNum, v.live and COLORS.fg or COLORS.muted, nf)
+        if sigUnit ~= "" then
+          dtext(cx + textW(sigNum, nf) + pad, ny + fontH(nf) - dh - math.floor(fontH(nf) * UNIT_DROP), sigUnit, COLORS.muted, dirF)
+        end
+      end
+    end
+    y = y + fh
+    dtext(x, y, num, COLORS.fg, big)
+    dtext(x + textW(num, big) + pad, y + bh - dh - math.floor(bh * UNIT_DROP), unit, COLORS.muted, dirF)
+    local dy = y + math.floor((bh - dh) / 2)
+    dtext(dx, dy, sec, COLORS.fg, dirF)
+    dtext(dx + textW(sec, dirF), dy, deg, COLORS.muted, dirF)
+    lcd.drawCircle(gx, dy + cr, cr, COLORS.rule or COLORS.track)
+    drawArrow(gx, dy + cr, cr - 2, v.bearing, v.live and COLORS.ok or COLORS.muted)
+    y = y + bh + p
+
+    -- Without link the line and bar mean nothing: left out, their room kept so
+    -- the QR code keeps its size.
+    if lineMode and v.live then
+      -- the three pairs spread evenly over the width
+      local cells = {
+        { "SIGNAL ", v.signal and (sigNum .. " dBm") or sigNum },
+        { "ALT ", fmt("%d " .. U.len, v.alt) },
+        { "SATS ", v.sats and tostring(v.sats) or "--", smallCol(v.satsLevel) },
+      }
+      local used = 0
+      for _, c in ipairs(cells) do used = used + textW(c[1], SMLSIZE) + textW(c[2], SMLSIZE) end
+      local spread = math.max(pad, math.floor((right - x - used) / 2))
+      local cx = x
+      for _, c in ipairs(cells) do
+        dtext(cx, y, c[1], COLORS.muted, SMLSIZE)
+        cx = cx + textW(c[1], SMLSIZE)
+        dtext(cx, y, c[2], c[3] or COLORS.fg, SMLSIZE)
+        cx = cx + textW(c[2], SMLSIZE) + spread
+      end
+      y = y + fh + p
+      -- finder bar over the width, the speaker at its right end
+      local spW = v.signal and fh or 0
+      drawSegBar(x, y, right - x - spW, barH, v.strength or 0)
+      if v.signal then drawSpeaker(right - math.floor(fh * 0.8), y + math.floor(barH / 2), fh, lit, v.muted) end
+      y = y + barH + p
+    elseif lineMode then
+      y = y + fh + p + barH + p
+    end
+
+    -- QR code bottom left, position text beside it.
+    local qr = v.qr
+    local textBlockW = textW("LON ", SMLSIZE) + textW("00.000000", SMLSIZE)
+    if qr then
+      local mods = qr.size + 2 * QR_QUIET
+      local m = math.max(1, math.floor(math.min(bottom - y, right - x - p - textBlockW) / mods))
+      local size = mods * m
+      local qx, qy = x, bottom - size
+      lcd.drawFilledRectangle(qx, qy, size, size, WHITE)
+      for _, r in ipairs(qr.runs) do
+        lcd.drawFilledRectangle(qx + (r[2] - 1 + QR_QUIET) * m, qy + (r[1] - 1 + QR_QUIET) * m,
+          r[3] * m, m, QR_DARK)
+      end
+      x, y = qx + size + p, qy + math.floor((size - 3 * fh) / 2)
+    else
+      y = bottom - 3 * fh
+    end
+    -- POSITION with live (or the age) beside it, then latitude and longitude with
+    -- LAT / LON labels, the values on one edge
+    local hx = x + textW("POSITION ", SMLSIZE)
+    dtext(x, y, "POSITION ", COLORS.muted, SMLSIZE)
+    if v.live then
+      dtext(hx, y, "live", COLORS.ok, SMLSIZE)
+    else   -- the age goes below the position when it does not fit beside the heading
+      local age = fmtAge(v.ageS or 0)
+      if hx + textW(age, SMLSIZE) <= right then dtext(hx, y, age, WARN_COL, SMLSIZE)
+      else dtext(x, y + 3 * fh, age, WARN_COL, SMLSIZE) end
+    end
+    local vx = x + math.max(textW("LAT ", SMLSIZE), textW("LON ", SMLSIZE))
+    dtext(x, y + fh, "LAT ", COLORS.muted, SMLSIZE)
+    dtext(vx, y + fh, string.format("%.5f", v.lat), COLORS.fg, SMLSIZE)
+    dtext(x, y + 2 * fh, "LON ", COLORS.muted, SMLSIZE)
+    dtext(vx, y + 2 * fh, string.format("%.5f", v.lon), COLORS.fg, SMLSIZE)
+  end
+
+  function drawSearch(ctx)
+    local v = ctx.w and ctx.w.search
+    if not v then return end
+    local z = ctx.zone
+    local pad = math.max(2, math.floor(z.w / 120))
+    local top = HDR_H
+    local s = math.min(z.h - top, math.floor(z.w / 2))
+    -- Small zones (e.g. a layout zone before App mode) would give negative circle radii.
+    if s < 6 * fontH(SMLSIZE) then return end
+    drawMap(v, 0, top, s, pad)
+    lcd.drawFilledRectangle(s, top, 1, z.h - top, COLORS.rule or COLORS.track)
+    drawSearchInfo(ctx, v, s + 1, top, z.w - s - 1, z.h - top, pad)
+  end
+
+  -- Text with its baseline at y.
+  -- A missing value ("--") is neutral: neither OK nor a warning colour; keep
+  -- holds col for a "--" that is itself a warning (unknown link mode).
+  local function btext(x, y, text, col, font, keep)
+    if text == "--" and not keep then col = COLORS.fg end
+    dtext(x, y - math.floor(fontH(font) * BASELINE + 0.5), text, col, font)
+  end
+
+  function rtext(right, y, text, col, font)
+    btext(right - textW(text, font), y, text, col, font)
+  end
+
+  -- Accent square plus title.
+  -- dy: design offset from the top of the body (post-flight columns start lower).
+  function drawTitle(L, x, text, dy)
+    dy = dy or 0
+    local s = L.s(11)
+    lcd.drawFilledRectangle(x, L.y(21 + dy), s, s, COLORS.accent)
+    btext(x + s + L.s(8), L.y(31 + dy), text, COLORS.accent, L.f.title)
+  end
+
+  -- Big value with unit and caption below; side block (label over value) right-aligned.
+  local HERO_Y = 98   -- big value baseline (design y), clear of the title
+  -- Satellite bars on the big value's baseline: one per GPS-core threshold
+  -- (satsBarsMax, 5 without it), 8 to 32 design px high, filled up to satsBars.
+  local function satBarsW(g, bw, bg) return (g.satsBarsMax or 5) * (bw + bg) - bg end
+  local function drawSatBars(L, x, g, bw, bg, col)
+    local n = g.satsBarsMax or 5
+    for i = 1, n do
+      local hh = L.s(8 + math.floor(24 * (i - 1) / math.max(n - 1, 1) + 0.5))
+      lcd.drawFilledRectangle(x + (i - 1) * (bw + bg), L.y(HERO_Y) - hh, bw, hh, (i <= (g.satsBars or 0)) and col or COLORS.track)
+    end
+  end
+  local function drawHero(L, x, right, num, unit, numCol, cap, sideLabel, sideValue, sideCol, keepDash)
+    local base = L.y(HERO_Y)
+    if num == "--" and not keepDash then numCol = COLORS.fg end   -- the unit too
+    btext(x, base, num, numCol, L.f.hero, keepDash)
+    if unit then btext(x + textW(num, L.f.hero) + L.s(6), base, unit, numCol, L.f.unit) end
+    btext(x, L.y(HERO_Y + 29), cap, COLORS.muted, L.f.cap)
+    if sideLabel then
+      rtext(right, L.y(HERO_Y - 35), sideLabel, COLORS.muted, L.f.label)
+      rtext(right, base, sideValue, sideCol or COLORS.fg, L.f.side)
+    end
+  end
+
+  -- Packet-rate caption and value: a "Full" mode moves into the caption ("MODE (Full)"
+  -- over "X100Hz"), so the value stays short beside the big number.
+  local function modeParts(mode)
+    local base = mode and string.match(mode, "^(.-) Full$")
+    if base then return "MODE (Full)", base end
+    return "MODE", mode or "--"
+  end
+
+  -- Label over value, rows from the given design y.
+  -- draw (optional) draws value itself: draw(L, x, baseline y, value).
+  local function drawCell(L, x, row0, label, value, col, draw)
+    btext(x, L.y(row0 + 10), label, COLORS.muted, L.f.label)
+    if draw then draw(L, x, L.y(row0 + 36), value) return end
+    btext(x, L.y(row0 + 36), value, col or COLORS.fg, L.f.value)
+  end
+
+  -- RSSI of both antennas, the inactive one grey. One value without a second antenna.
+  local function drawRssi(L, x, y, l)
+    local col = smallCol(l.rssiLevel)
+    if not l.rss2 then btext(x, y, fmt("%d", l.rssi), col, L.f.value) return end
+    for i, v in ipairs({ l.rss1, l.rss2 }) do
+      local text = fmt("%d", v)
+      btext(x, y, text, (l.ant and l.ant ~= i) and COLORS.muted or col, L.f.value)
+      x = x + textW(text, L.f.value)
+      if i == 1 then btext(x, y, " / ", COLORS.fg, L.f.value); x = x + textW(" / ", L.f.value) end
+    end
+  end
+
+  -- Rows on a 57 px pitch from y 249, so the battery's third row lines up with
+  -- the GPS row at the bottom (363) and the link starts with the battery.
+  local GRID_TOP, GRID_PITCH = 249, 57
+
+  local function drawGrid(L, x, w, cells)
+    local half = math.floor(w / 2)
+    for i, c in ipairs(cells) do
+      local row = math.floor((i - 1) / 2)
+      drawCell(L, x + ((i - 1) % 2) * half, GRID_TOP + GRID_PITCH * row, c[1], c[2], c[3], c[4])
+    end
+  end
+
+  -- Bar filled to pct with threshold marks { pct, rgb } (below them is worse); by
+  -- (optional) its top in px.
+  local function drawBar(L, x, w, pct, col, marks, by)
+    local bh, r = L.y(BAR.BOTTOM) - L.y(BAR.TOP), L.s(4)
+    by = by or L.y(BAR.TOP)
+    if BAR.drawStyled(L, x, by, w, bh, false, 1, pct, 100, col, col, marks) then return end
+    fillRounded(x, by, w, bh, r, COLORS.track)
+    local fw = math.floor(w * math.max(0, math.min(100, pct or 0)) / 100)
+    fillBar(x, by, fw, bh, r, col)
+    local t = L.s(4)
+    for _, m in ipairs(marks) do
+      lcd.drawFilledRectangle(x + math.floor(w * m[1] / 100), by - t, L.s(3), bh + 2 * t, rgb(m[2]))
+    end
+  end
+
+  -- text cut to maxW with "..", keep (e.g. " #3") stays whole.
+  function cutText(text, keep, maxW, font)
+    if textW(text .. keep, font) <= maxW then return text .. keep end
+    while #text > 0 and textW(text .. ".." .. keep, font) > maxW do text = string.sub(text, 1, -2) end
+    return text .. ".." .. keep
+  end
+
+  -- Pack name as a column title: the full name when it fits, else the one without
+  -- the manufacturer, cut with ".." if still too long; the number ("#3", "#1+2") whole.
+  local function packTitle(L, w, name, short)
+    name = name or "--"
+    local maxW = w - L.s(19)
+    if textW(name, L.f.title) <= maxW then return name end
+    name = short or name
+    local num = string.match(name, " #[%d%+]+$") or ""
+    return cutText(string.sub(name, 1, #name - #num), num, maxW, L.f.title)
+  end
+
+  -- Stage field (OK green, WARNING yellow, CRITICAL red) with its top at design y;
+  -- left-aligned at x, or right-aligned at x when right.
+  local STAGE_FIELD_Y = 108   -- compass page: under the side value, right-aligned
+  local function drawStage(L, x, right, stage, y)
+    local word = (stage == 2 and "CRITICAL") or (stage == 1 and "WARNING") or "OK"
+    local f, pad = L.f.stage, L.s(8)
+    local ww, wh = textW(word, f) + 2 * pad, fontH(f)
+    local wx, wy = right and x - ww or x, L.y(y)
+    fillRounded(wx, wy, ww, wh, L.s(4), STAGE_COL[stage] or COLORS.ok)
+    dtext(wx + pad, wy, word, (stage == 2) and WHITE or DARK_TEXT, f)
+  end
+
+  local function drawBattery(L, x, w, b, sideLabel, sideValue, sideCol)
+    local right = x + w
+    local stage = b.level or 0
+    local col = levelCol(stage)
+    local hot = smallCol(b.vLevel)   -- per-cell voltage against the chemistry
+    drawTitle(L, x, packTitle(L, w, b.name, b.nameShort))
+    drawHero(L, x, right, fmt("%d", b.pct), "%", col, "REMAINING",
+             sideValue and sideLabel, sideValue, sideCol)
+    if b.pct then drawStage(L, right, true, stage, STAGE_FIELD_Y) end
+    drawBar(L, x, w, b.pct, col, { { b.warn, WARN_RGB }, { b.crit, CRIT_RGB } })
+    drawGrid(L, x, w, {
+      { "PACK", fmt("%.1f V", b.volt), hot },
+      { "PER CELL", fmt("%.2f V", b.cell), hot },
+      { "LEFT", fmtMah(b.left), smallCol(b.level) },
+      { "USED", fmtMah(b.used) },
+      { "CURRENT", fmtAmps(b.amps) },   -- capacity is in the title
+    })
+  end
+
+  -- Warning sign: triangle h px high centred on cx from top, "!" in inner.
+  local function drawWarnSign(cx, top, h, col, inner)
+    local hw = math.floor(h * 0.6)
+    fillTri(cx - hw, top + h, cx + hw, top + h, cx, top, col)
+    local bw = math.max(2, math.floor(h * 0.12))
+    lcd.drawFilledRectangle(cx - math.floor(bw / 2), top + math.floor(h * 0.35), bw, math.floor(h * 0.33), inner)
+    lcd.drawFilledRectangle(cx - math.floor(bw / 2), top + math.floor(h * 0.76), bw, bw, inner)
+  end
+
+  -- Battery column while armed without a chosen pack: no % and no warnings, so
+  -- a yellow notice instead of an empty column.
+  local function drawNoPack(L, x, w)
+    local s, cx = L.s(11), x + math.floor(w / 2)
+    lcd.drawFilledRectangle(x, L.y(21), s, s, WARN_COL)
+    btext(x + s + L.s(8), L.y(31), "NO PACK", WARN_COL, L.f.title)
+    drawWarnSign(cx, L.y(80), L.s(80), WARN_COL, DARK_TEXT)
+    local f = MIDSIZE
+    if textW("NO BATTERY", f) > w then f = L.f.value end
+    for i, t in ipairs({ "NO BATTERY", "SELECTED" }) do
+      btext(cx - math.floor(textW(t, f) / 2), L.y(225 + (i - 1) * 40), t, WARN_COL, f)
+    end
+    -- one line, or two where the column is narrow (horizon page)
+    local fv = L.f.value
+    local lines = (textW("No battery warnings", fv) <= w) and { "No battery warnings" } or { "No battery", "warnings" }
+    for i, t in ipairs(lines) do
+      btext(cx - math.floor(textW(t, fv) / 2), L.y(315 + (i - 1) * 32), t, COLORS.fg, fv)
+    end
+  end
+
+  -- TX power label with the link core's DYN / MAX tag (dynamic power below the
+  -- maximum / at it or fixed); none while the module did not answer.
+  local function txLabel(l)
+    return l.pwrTag and ("TX POWER (" .. l.pwrTag .. ")") or "TX POWER"
+  end
+
+  -- Lightened end of the range bar: the stage colour mixed with the track, drawn
+  -- opaque so it can have round corners (translucent circles would overlap).
+  local RESERVE_TRACK = 0.6   -- share of the track in the mix
+  local STAGE_RGB = { [1] = WARN_RGB, [2] = CRIT_RGB }
+  local function reserveColor(stage)
+    return mixRGB(STAGE_RGB[stage] or COLORS.rgb.ok, COLORS.rgb.track, RESERVE_TRACK)
+  end
+
+  local function drawLink(L, x, w, l, linkUp)
+    local right = x + w
+    local col = STAGE_COL[l.stage] or COLORS.ok
+    drawTitle(L, x, l.modLine)
+    -- Heartbeat top right, centred on the title square, while packets arrive.
+    if linkUp then drawHeartbeat(right - HEARTBEAT_R, L.y(21) + math.floor(L.s(11) / 2)) end
+    -- A mode without a sensitivity limit is a warning in the link core (as in
+    -- link-sentinel's widget): "--" in the stage colour and a full bar.
+    local unknown = l.sensLimit == 0
+    local modeCap, modeVal = modeParts(l.mode)
+    drawHero(L, x, right, fmt("%d", l.range), "%", col, "RANGELIMIT", modeCap, modeVal, nil, unknown)
+
+    -- Range bar: fills towards the limit. With dynamic TX
+    -- power below the maximum the end the bar would lose at full power is lightened.
+    local by, bh, r = L.y(BAR.TOP), L.y(BAR.BOTTOM) - L.y(BAR.TOP), L.s(4)
+    local pct = unknown and 100 or math.max(0, math.min(100, l.range or 0))
+    local solid = (l.reserve and not unknown) and math.max(0, pct - l.reserve) or pct
+    -- zone above the stage 1 limit
+    if not BAR.drawStyled(L, x, by, w, bh, false, 1, pct, solid, col, reserveColor(l.stage),
+                          { { not unknown and l.warn, WARN_RGB } }, true) then
+      fillRounded(x, by, w, bh, r, COLORS.track)
+      local fw, sw = math.floor(w * pct / 100), math.floor(w * solid / 100)
+      -- lightened end under the solid part, which is squared off where it ends
+      if fw > sw then fillBar(x, by, fw, bh, r, reserveColor(l.stage)) end
+      if sw > 0 then
+        if fillBar(x, by, sw, bh, r, col) and fw > sw then lcd.drawFilledRectangle(x + sw - r, by, r, bh, col) end
+      end
+      if l.warn and not unknown then   -- stage 1 mark as on the battery bar
+        local t = L.s(4)
+        lcd.drawFilledRectangle(x + math.floor(w * l.warn / 100), by - t, L.s(3), bh + 2 * t, WARN_COL)
+      end
+    end
+    drawStage(L, right, true, l.stage, STAGE_FIELD_Y)
+
+    drawGrid(L, x, w, {
+      { "LQ", fmt("%d %%", l.lq), smallCol(l.lqStage) },
+      { "RSSI dBm", l, nil, drawRssi },
+      { "RSNR", fmt("%d dB", l.rsnr) },
+      { txLabel(l), fmt("%d mW", l.tpwr) },
+    })
+  end
+
+  -- Compass from GPS Homer's compass.lua (the same drawing on both widgets):
+  -- Nose up or North up by the Compass option; none without the file.
+  NORTH_UP = false
+  -- kind from compass.label: "ring" (before home), "house" (on the home point) or
+  -- "arrow"; course and rel smoothed like on GPS Homer.
+  local function compassR(L) return math.floor(70 * L.k * 0.8 + 0.5) end   -- design: 200 unit compass drawn at 160 px
+  local function drawCompass(L, cx, cy, g, kind, course, rel)
+    local R = compassR(L)
+    local col = { track = COLORS.rule or COLORS.track, fg = COLORS.fg, muted = COLORS.muted, face = COLORS.face }
+    if kind ~= "arrow" then
+      compass.ring(cx, cy, R, NORTH_UP and 0 or -(course or 0), nil, false, NORTH_UP, col)
+      if kind == "house" then compass.house(cx, cy, math.floor(R * 0.55), COLORS.fg, COLORS.track) end
+      return
+    end
+    compass.draw(cx, cy, R, { course = course, rel = rel, bearing = g.bearing }, NORTH_UP, false, col)
+  end
+
+  -- Satellites as the big value, the bars on the right (stages as GPS Homer).
+  local function drawSats(L, x, right, g)
+    local satCol = levelCol(g.satsLevel)
+    drawHero(L, x, right, fmt("%d", g.sats), nil, satCol, "SATS")
+    local bw, bg = L.s(8), L.s(3)
+    drawSatBars(L, right - satBarsW(g, bw, bg), g, bw, bg, satCol)
+  end
+
+  local function drawGps(L, x, w, g, alert, ctx)
+    local right = x + w
+    drawTitle(L, x, "GPS")
+    drawSats(L, x, right, g)
+
+    -- Compass and the line under it as on GPS Homer (shared compass.lua): what to
+    -- show and the text; course and rel smoothed per widget.
+    if compass then
+      local sm = ctx.smooth or {}
+      ctx.smooth = sm
+      sm.course = compass.smooth(sm.course, g.course)
+      sm.rel    = compass.smooth(sm.rel, g.rel)
+      local kind, lb = compass.label({ gpsState = g.gpsState, noHome = g.noHome, atHome = g.atHome, alert = alert,
+                                       courseValid = g.courseValid, estimated = g.estimated, rel = sm.rel,
+                                       sector = g.sector, bearing = g.bearing },
+                                     { ahead = g.ahead or 15, behind = g.behind or 165 })
+      -- the letters keep their size on small screens: the line moves down to stay clear of the S
+      local cx, cy = x + math.floor(w / 2), L.y(208)
+      local sBottom = cy + compass.letterRadius(compassR(L)) + math.ceil(fontH(SMLSIZE) / 2)
+      local base = math.max(L.y(308), sBottom + math.max(3, L.s(6)) + math.floor(fontH(L.f.value) * BASELINE + 0.5))
+      drawCompass(L, cx, cy, g, kind, sm.course, sm.rel)
+      local col = (lb.col == "warn" and WARN_COL) or (lb.col == "crit" and CRIT_COL)
+                  or (lb.col == "muted" and COLORS.muted) or COLORS.fg
+      if lb.cap then
+        local gap = L.s(6)
+        local lw = textW(lb.cap, L.f.label) + gap + textW(lb.text, L.f.value)
+        local lx = cx - math.floor(lw / 2)
+        btext(lx, base, lb.cap, COLORS.muted, L.f.label)
+        btext(lx + textW(lb.cap, L.f.label) + gap, base, lb.text, col, L.f.value)
+      else
+        local t = (textW(lb.text, L.f.value) <= w) and lb.text or lb.short
+        btext(cx - math.floor(textW(t, L.f.value) / 2), base, t, col, L.f.value)
+      end
+    end
+
+    local half = math.floor(w / 2)
+    drawCell(L, x, GRID_TOP + 2 * GRID_PITCH, "ALT", fmt("%d " .. U.len, g.alt), STAGE_COL[g.altLevel])
+    drawCell(L, x + half, GRID_TOP + 2 * GRID_PITCH, "DIST", distText(g.dist), STAGE_COL[g.distLevel])
+  end
+
+  -- Column lines from top (default: under the header) down to bottom. All three
+  -- modules on: GPS narrower in the middle, battery and link share the rest; a
+  -- module switched off frees its column and the others share the width equally.
+  -- Returns x, w of battery (1, 2), GPS (3, 4) and link (5, 6), nil when off.
+  local COL_MODULES = { "lipo", "gps", "link" }
+  local function columns(L, z, on, bottom, top)
+    top = top or HDR_H
+    on = on or {}
+    local shown = {}
+    for i, k in ipairs(COL_MODULES) do if on[k] ~= false then shown[#shown + 1] = i end end
+    local n = #shown
+    local edges = { 0 }
+    if n == 3 then
+      local sideW = math.floor((z.w - L.x(GPS_W)) / 2)
+      edges = { 0, sideW, z.w - sideW }
+    else
+      for j = 2, n do edges[j] = math.floor((j - 1) * z.w / n) end
+    end
+    edges[n + 1] = z.w
+    local pad, c = L.x(18), {}
+    for j, i in ipairs(shown) do
+      local x0, x1 = edges[j], edges[j + 1]
+      if j > 1 then lcd.drawFilledRectangle(x0, top, 1, bottom - top, COLORS.rule or COLORS.track) end
+      c[2 * i - 1], c[2 * i] = x0 + pad, x1 - x0 - 2 * pad
     end
     return c
   end
 
-  -- Pack selection inside the battery column: window around the cursor, confirm
-  -- hold as a bar behind the selected row, the stick hint at the bottom. A
-  -- triangle above and below the list while the cursor can move that way (the
-  -- elevator gesture): accent while the elevator leans that way, nudging until
-  -- the step counts. The selected name scrolls (restarting when the cursor
-  -- moves), the others are cut.
-  function drawPackList(L, x, w, b, ctx)   -- also drawn on the flight page and by the views
-    drawTitle(L, x, "SELECT PACK")
-    local font = L.f.value
-    local rowH = L.y(PACK_TOP + PACK_ROW_H) - L.y(PACK_TOP)
-    local maxRows = math.floor((STATUS_Y - 24 - PACK_TOP) / PACK_ROW_H)
-    local cursor = b.cursor or 1
-    if ctx.marqueeRow ~= cursor then ctx.marqueeRow, ctx.marqueeSince = cursor, getTime() end
-    local start = math.max(1, math.min(cursor - math.floor((maxRows - 1) / 2), #b.packs - maxRows + 1))
-    for i = start, math.min(#b.packs, start + maxRows - 1) do
-      local pk, y = b.packs[i], L.y(PACK_TOP + (i - start) * PACK_ROW_H)
-      local sel = i == cursor
-      if sel and (b.hold or 0) > 0 then
-        lcd.drawFilledRectangle(x, y, math.floor(w * math.min(1, b.hold)), rowH - 2, COLORS.accent, CONFIRM_FILL_OPACITY)
+  -- Other page styles are files of their own beside this one
+  -- (/WIDGETS/WINGMAN/<name>.lua), loaded when first shown and dropped when another
+  -- one is chosen. Each returns function(K), K the helpers and constants it draws
+  -- with, and from it its pages (flight, pre). nil for the built-in style and when
+  -- the file is missing or fails. VIEW.more: helpers defined further down.
+  local VIEW = { files = { horizon = true, tiles = true } }
+  local function loadView(name)
+    if not VIEW.files[name] then name = nil end
+    if VIEW.name ~= name then
+      VIEW.name, VIEW.kit, VIEW.pages = name, nil, nil
+      local chunk = name and loadScript("/WIDGETS/WINGMAN/" .. name .. ".lua")
+      local ok, make = pcall(chunk)
+      if ok and type(make) == "function" then
+        VIEW.kit = {
+          core = core, cutText = cutText, mixRGB = mixRGB, DARK_TEXT = DARK_TEXT, CAP_TOP = CAP_TOP, CAP_H = CAP_H,
+          compass = compass, textW = textW, fontH = fontH, dtext = dtext, btext = btext, rtext = rtext,
+          fmt = fmt, fmtMah = fmtMah, fmtAmps = fmtAmps, fmtTimer = fmtTimer, distText = distText,
+          fillRounded = fillRounded, fillTri = fillTri, drawHeartbeat = drawHeartbeat,
+          WARN_COL = WARN_COL, CRIT_COL = CRIT_COL, WARN_RGB = WARN_RGB, CRIT_RGB = CRIT_RGB, STAGE_COL = STAGE_COL,
+          HERO_Y = HERO_Y, BASELINE = BASELINE, HEARTBEAT_R = HEARTBEAT_R, BAR = BAR,
+          levelCol = levelCol, smallCol = smallCol, reserveColor = reserveColor,
+          drawTitle = drawTitle, packTitle = packTitle, drawStage = drawStage,
+          drawNoPack = drawNoPack, drawWarnSign = drawWarnSign,
+          modeParts = modeParts, txLabel = txLabel, satBarsW = satBarsW, drawSatBars = drawSatBars,
+        }
+        for k, f in pairs(VIEW.more or {}) do VIEW.kit[k] = f end
+        ok, VIEW.pages = pcall(make, VIEW.kit)
+        if not ok or type(VIEW.pages) ~= "table" then VIEW.pages = nil end
       end
-      local prefix = sel and "> " or "  "
-      local suffix = string.format(" #%d (%dc)", pk.pos, pk.cycles)
-      local nameW = w - textW(prefix .. suffix, font)
-      local text = sel and marqueeText(pk.name, nameW, getTime() - ctx.marqueeSince, font)
-                   or cutText(pk.name, "", nameW, font)
-      -- the number sits fixed at the right edge, so it never jumps with the scrolling name
-      local ty, col = y + math.floor((rowH - fontH(font)) / 2), sel and COLORS.accent or COLORS.fg
-      dtext(x, ty, prefix .. text, col, font)
-      dtext(x + w - textW(suffix, font), ty, suffix, col, font)
     end
-    local tw, th, cx = L.s(12), L.s(7), x + math.floor(w / 2)
-    local rows = math.min(#b.packs, maxRows)
-    for dir = -1, 1, 2 do   -- -1 up, 1 down
-      if dir < 0 and cursor > 1 or dir > 0 and cursor < #b.packs then
-        local lean = -dir * (b.ele or 0) > 0.05   -- elevator up (positive) moves the cursor up
-        local top = L.y(PACK_TOP) - L.s(3) - th
-        -- Up: never further than to the title's baseline (small screens have 1 or 2 px).
-        local amp = dir < 0 and math.min(L.s(3), math.max(0, top - L.y(31) - 1)) or L.s(3)
-        local d = (lean and b.eleArmed) and dir * nudge(amp) or 0
-        local col = lean and COLORS.accent or COLORS.muted
-        if dir < 0 then
-          local ty = top + d
-          fillTri(cx - math.floor(tw / 2), ty + th, cx + math.floor(tw / 2), ty + th, cx, ty, col)
-        else
-          local ty = L.y(PACK_TOP + rows * PACK_ROW_H) + L.s(2) + d
-          fillTri(cx - math.floor(tw / 2), ty, cx + math.floor(tw / 2), ty, cx, ty + th, col)
+    if VIEW.pages then VIEW.kit.COLORS, VIEW.kit.U = COLORS, U end   -- set per refresh
+    return VIEW.pages
+  end
+
+  local drawPackList   -- pack selection in the battery column, with the preflight page below
+
+  function drawFlight(ctx)
+    local v = ctx.w and ctx.w.flight
+    if not v then return end
+    local z = ctx.zone
+    if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
+    local L = flightLayout(z)
+    local view = loadView(ctx.w.gpsView)
+    if view and view.flight and view.flight(ctx, L, z, v) ~= false then return end   -- false: not without GPS
+    local c = columns(L, z, ctx.w.on, z.h)
+    if v.batt and c[1] then
+      -- Side value chosen in the settings tool: Timer 1 (none while off) or Lipo Nanny's time left.
+      if ctx.w.flightTime == "timeleft" then
+        drawBattery(L, c[1], c[2], v.batt, "TIME LEFT", v.batt.timeLeft)
+      else
+        drawBattery(L, c[1], c[2], v.batt, "TIMER", ctx.w.timerS and fmtTimer(ctx.w.timerS), smallCol(ctx.w.timerLevel))
+      end
+    elseif v.packSel and c[1] then   -- disarmed again without a pack
+      drawPackList(L, c[1], c[2], v.packSel, ctx)
+    elseif v.noPack and c[1] then
+      drawNoPack(L, c[1], c[2])
+    end
+    if not (v.packSel and c[1]) then ctx.marqueeRow = nil end   -- next selection starts its marquee anew
+    if v.gps and c[3] then drawGps(L, c[3], c[4], v.gps, ctx.w.alert, ctx) end
+    if v.link and c[5] then drawLink(L, c[5], c[6], v.link, ctx.w.linkUp) end
+  end
+
+  -- ---------------------------------------------------------------------------
+  -- Preflight page: the flight page's columns, 300 of 418 design px high, each
+  -- with a status line at the bottom; below a strip with the ready field (GO /
+  -- CHECK), the line next to it and the versions. Statuses come from the core.
+  -- ---------------------------------------------------------------------------
+  local secsLeft, countdownW, drawCountdown
+  do
+    local PRE_COLS_H = 300
+    local STATUS_Y   = 282   -- status line baseline (design y)
+    local PACK_TOP, PACK_ROW_H = 50, 36
+    local READY_W, READY_H = 190, 76
+    local CONFIRM_FILL_OPACITY = 8   -- confirm hold bar behind the selected pack
+
+    -- Dot plus status text in its level colour.
+    local function drawStatus(L, x, st)
+      if not st then return end
+      local col, font = levelCol(st.level), L.f.value
+      local fh, d = fontH(font), L.s(10)
+      local base = L.y(STATUS_Y)
+      local cy = base - math.floor(fh * (BASELINE - CAP_TOP - CAP_H / 2) + 0.5)
+      lcd.drawFilledCircle(x + math.floor(d / 2), cy, math.floor(d / 2), col)
+      btext(x + d + L.s(8), base, st.text, col, font)
+    end
+
+    -- Bar and cells spread with equal gaps between the big value's caption and the
+    -- status line: bar top, cell label baseline and label-to-value pitch in px.
+    local function preRows(L)
+      local top = L.y(HERO_Y + 29)
+      local bottom = L.y(STATUS_Y) - math.floor(fontH(L.f.value) * (BASELINE - CAP_TOP) + 0.5)
+      local bh = L.y(BAR.BOTTOM) - L.y(BAR.TOP)
+      local capH = math.floor(fontH(L.f.label) * CAP_H + 0.5)
+      local pitch = L.y(36) - L.y(10)   -- label to value baseline, as drawCell
+      local gap = math.floor((bottom - top - bh - capH - pitch) / 3)
+      return top + gap, top + 2 * gap + bh + capH, pitch
+    end
+
+    -- Two cells { label, value, col, draw } (as drawCell) on the preflight cell row.
+    local function drawPreCells(L, x, w, cells)
+      local _, base, pitch = preRows(L)
+      for i, c in ipairs(cells) do
+        local cx = x + (i - 1) * math.floor(w / 2)
+        btext(cx, base, c[1], COLORS.muted, L.f.label)
+        if c[4] then c[4](L, cx, base + pitch, c[2]) else btext(cx, base + pitch, c[2], c[3] or COLORS.fg, L.f.value) end
+      end
+    end
+
+    local function drawPreBattery(L, x, w, b, st)
+      local col = levelCol(st.batt.level)
+      drawTitle(L, x, packTitle(L, w, b.name, b.nameShort))
+      local small = smallCol(b.level)
+      -- PER CELL and PACK by the cell voltage as on the flight page; bar, cells and status by the rest
+      drawHero(L, x, x + w, fmt("%.2f", b.cell), "V", levelCol(b.vLevel), "PER CELL", "PACK", fmt("%.1f V", b.volt), smallCol(b.vLevel))
+      drawBar(L, x, w, b.pct, col, { { b.warn, WARN_RGB }, { b.crit, CRIT_RGB } }, preRows(L))
+      drawPreCells(L, x, w, { { "REMAINING", fmt("%d %%", b.pct), small }, { "LEFT", fmtMah(b.left), small } })
+      drawStatus(L, x, st.batt)
+    end
+
+    -- Marquee as in LiPo Nanny's selection popup: a name too long for its row
+    -- scrolls by one character per MARQUEE_STEP, pausing MARQUEE_PAUSE steps at the
+    -- start and the end. Whole characters, because a widget can't clip text.
+    local MARQUEE_STEP  = 30   -- 0.3 s (getTime units)
+    local MARQUEE_PAUSE = 3
+
+    -- True for a UTF-8 continuation byte (never the start of a character).
+    local function isContByte(s, i)
+      local b = string.byte(s, i)
+      return b ~= nil and b >= 128 and b < 192
+    end
+
+    -- Longest part of s from byte first on that fits maxW, never ending inside a
+    -- multi-byte character. Binary search: ~log2(#s) measurements.
+    local function fitFrom(s, first, maxW, font)
+      local lo, hi = first - 1, #s
+      if textW(string.sub(s, first), font) <= maxW then return string.sub(s, first) end
+      while hi - lo > 1 do
+        local mid = math.floor((lo + hi) / 2)
+        if textW(string.sub(s, first, mid), font) <= maxW then lo = mid else hi = mid end
+      end
+      while lo >= first and isContByte(s, lo + 1) do lo = lo - 1 end
+      return string.sub(s, first, lo)
+    end
+
+    -- Scroll steps until the end of name fits maxW (0: the whole name fits), one
+    -- per byte: a multi-byte character just holds its place one step longer.
+    local function marqueeSteps(name, maxW, font)
+      if textW(name, font) <= maxW then return 0 end
+      local lo, hi = 1, #name
+      while lo < hi do
+        local mid = math.floor((lo + hi) / 2)
+        if textW(string.sub(name, mid), font) <= maxW then hi = mid else lo = mid + 1 end
+      end
+      return lo - 1
+    end
+
+    -- First byte shown at time t: one step per MARQUEE_STEP, MARQUEE_PAUSE steps
+    -- at the start and the end, never inside a multi-byte character.
+    local function marqueeFirst(name, t, steps)
+      local pos = math.floor(t / MARQUEE_STEP) % (steps + 2 * MARQUEE_PAUSE) - MARQUEE_PAUSE
+      local first = math.max(0, math.min(steps, pos)) + 1
+      while isContByte(name, first) do first = first + 1 end
+      return first
+    end
+
+    -- The part of name to show at time t (getTime units since the row got the cursor).
+    local function marqueeText(name, maxW, t, font)
+      local steps = marqueeSteps(name, maxW, font)
+      if steps == 0 then return name end
+      return fitFrom(name, marqueeFirst(name, t, steps), maxW, font)
+    end
+    packMarquee = marqueeText
+
+    -- KEPT.marquee and KEPT.cut: as marqueeText and cutText, but each text measured
+    -- once per width and font (the switch page draws many texts every frame); the
+    -- memo starts over at KEPT.max texts. Measuring is spread over frames: at most
+    -- KEPT.left new measurements per frame (set by the caller), the next marquee
+    -- step measured ahead; past that nil (KEPT.missed) or the last marquee step.
+    KEPT = { memo = {}, n = 0, max = 400, left = 0 }
+    -- A new memo slot for key when this frame may still measure, else nil.
+    local function keptSlot(key)
+      if KEPT.left <= 0 then KEPT.missed = true; return false end
+      if KEPT.n >= KEPT.max then KEPT.memo, KEPT.n = {}, 0 end
+      KEPT.n, KEPT.left = KEPT.n + 1, KEPT.left - 1
+      return true
+    end
+    function KEPT.marquee(name, maxW, t, font, key)   -- key: as built here, when the caller keeps it
+      key = key or (font .. "|" .. maxW .. "|" .. name)
+      local m = KEPT.memo[key]
+      if not m then
+        if not keptSlot(key) then return nil end
+        m = { steps = marqueeSteps(name, maxW, font) }
+        KEPT.memo[key] = m
+      end
+      if m.steps == 0 then return name end
+      local step = math.floor(t / MARQUEE_STEP)
+      if m.at == step then return m.last end
+      local first = marqueeFirst(name, t, m.steps)
+      local part = m[first]
+      if not part then
+        if KEPT.left <= 0 then KEPT.missed = KEPT.missed or not m.last; return m.last end
+        part, KEPT.left = fitFrom(name, first, maxW, font), KEPT.left - 1
+        m[first] = part
+      end
+      m.last, m.at = part, step
+      if m.ahead ~= first and KEPT.left > 0 then   -- once per step: the next one
+        local nxt = marqueeFirst(name, t + MARQUEE_STEP, m.steps)
+        if not m[nxt] then m[nxt], KEPT.left = fitFrom(name, nxt, maxW, font), KEPT.left - 1 end
+        m.ahead = first
+      end
+      return part
+    end
+    function KEPT.cut(text, maxW, font)
+      local key = "cut|" .. font .. "|" .. maxW .. "|" .. text
+      local c = KEPT.memo[key]
+      if not c then
+        if not keptSlot(key) then return nil end
+        c = cutText(text, "", maxW, font)
+        KEPT.memo[key] = c
+      end
+      return c
+    end
+
+    -- Pack selection inside the battery column: window around the cursor, confirm
+    -- hold as a bar behind the selected row, the stick hint at the bottom. A
+    -- triangle above and below the list while the cursor can move that way (the
+    -- elevator gesture): accent while the elevator leans that way, nudging until
+    -- the step counts. The selected name scrolls (restarting when the cursor
+    -- moves), the others are cut.
+    function drawPackList(L, x, w, b, ctx)   -- also drawn on the flight page and by the views
+      drawTitle(L, x, "SELECT PACK")
+      local font = L.f.value
+      local rowH = L.y(PACK_TOP + PACK_ROW_H) - L.y(PACK_TOP)
+      local maxRows = math.floor((STATUS_Y - 24 - PACK_TOP) / PACK_ROW_H)
+      local cursor = b.cursor or 1
+      if ctx.marqueeRow ~= cursor then ctx.marqueeRow, ctx.marqueeSince = cursor, getTime() end
+      local start = math.max(1, math.min(cursor - math.floor((maxRows - 1) / 2), #b.packs - maxRows + 1))
+      for i = start, math.min(#b.packs, start + maxRows - 1) do
+        local pk, y = b.packs[i], L.y(PACK_TOP + (i - start) * PACK_ROW_H)
+        local sel = i == cursor
+        if sel and (b.hold or 0) > 0 then
+          lcd.drawFilledRectangle(x, y, math.floor(w * math.min(1, b.hold)), rowH - 2, COLORS.accent, CONFIRM_FILL_OPACITY)
+        end
+        local prefix = sel and "> " or "  "
+        local suffix = string.format(" #%d (%dc)", pk.pos, pk.cycles)
+        local nameW = w - textW(prefix .. suffix, font)
+        local text = sel and marqueeText(pk.name, nameW, getTime() - ctx.marqueeSince, font)
+                     or cutText(pk.name, "", nameW, font)
+        -- the number sits fixed at the right edge, so it never jumps with the scrolling name
+        local ty, col = y + math.floor((rowH - fontH(font)) / 2), sel and COLORS.accent or COLORS.fg
+        dtext(x, ty, prefix .. text, col, font)
+        dtext(x + w - textW(suffix, font), ty, suffix, col, font)
+      end
+      local tw, th, cx = L.s(12), L.s(7), x + math.floor(w / 2)
+      local rows = math.min(#b.packs, maxRows)
+      for dir = -1, 1, 2 do   -- -1 up, 1 down
+        if dir < 0 and cursor > 1 or dir > 0 and cursor < #b.packs then
+          local lean = -dir * (b.ele or 0) > 0.05   -- elevator up (positive) moves the cursor up
+          local top = L.y(PACK_TOP) - L.s(3) - th
+          -- Up: never further than to the title's baseline (small screens have 1 or 2 px).
+          local amp = dir < 0 and math.min(L.s(3), math.max(0, top - L.y(31) - 1)) or L.s(3)
+          local d = (lean and b.eleArmed) and dir * nudge(amp) or 0
+          local col = lean and COLORS.accent or COLORS.muted
+          if dir < 0 then
+            local ty = top + d
+            fillTri(cx - math.floor(tw / 2), ty + th, cx + math.floor(tw / 2), ty + th, cx, ty, col)
+          else
+            local ty = L.y(PACK_TOP + rows * PACK_ROW_H) + L.s(2) + d
+            fillTri(cx - math.floor(tw / 2), ty, cx + math.floor(tw / 2), ty, cx, ty + th, col)
+          end
         end
       end
+      -- Gesture hint on the status line: elevator moves the cursor (the knob shows
+      -- it), aileron held right selects.
+      local fh = fontH(L.f.cap)
+      drawStickHint(ctx.zone, { right = "Select", hold = b.hold, stick = b.stick, ele = b.ele, armed = b.armed, x = x,
+                                cy = L.y(STATUS_Y) - math.floor(fh * BASELINE + 0.5) + math.floor(fh / 2) })
     end
-    -- Gesture hint on the status line: elevator moves the cursor (the knob shows
-    -- it), aileron held right selects.
-    local fh = fontH(L.f.cap)
-    drawStickHint(ctx.zone, { right = "Select", hold = b.hold, stick = b.stick, ele = b.ele, armed = b.armed, x = x,
-                              cy = L.y(STATUS_Y) - math.floor(fh * BASELINE + 0.5) + math.floor(fh / 2) })
-  end
 
-  local function drawPreGps(L, x, w, g, st)
-    drawTitle(L, x, "GPS")
-    drawSats(L, x, x + w, g)
-    drawPreCells(L, x, w, { { g.dopKind or "PDOP", g.dop and string.format("%.1f", g.dop) or "--",
-                              g.dop and smallCol(st.dopStage) }, { "FIX", g.fix or "--", smallCol(g.fixLevel) } })
-    drawStatus(L, x, st.gps)
-  end
-
-  local function drawPreLink(L, x, w, l, st, linkUp)
-    local right = x + w
-    drawTitle(L, x, l.modLine)
-    if linkUp then drawHeartbeat(right - HEARTBEAT_R, L.y(21) + math.floor(L.s(11) / 2)) end
-    local modeCap, modeVal = modeParts(l.mode)
-    local col = st.lqLevel and levelCol(st.lqLevel) or COLORS.fg
-    drawHero(L, x, right, fmt("%d", l.lq), "%", col, "LQ", modeCap, modeVal)
-    -- red mark at the link core's stage 2 LQ limit
-    drawBar(L, x, w, l.lq, col, l.lqCrit and { { l.lqCrit, CRIT_RGB } } or {}, preRows(L))
-    drawPreCells(L, x, w, { { "RSSI dBm", l, nil, drawRssi }, { txLabel(l), fmt("%d mW", l.tpwr) } })
-    drawStatus(L, x, st.link)
-  end
-
-  -- Seconds left on a page timer that started at `since` (the core's ms clock,
-  -- getTime() * 10) and runs `total` ms.
-  function secsLeft(since, total)
-    return math.max(0, math.ceil((total - (getTime() * 10 - since)) / 1000))
-  end
-
-  -- Countdown at the bottom right (preflight and post-flight page): text left of
-  -- a bar that runs empty. countdownW is the width it takes.
-  function countdownW(L, label)
-    return L.x(CD_BAR_W) + L.s(12) + textW(label .. " in 00 s", SMLSIZE)
-  end
-  function drawCountdown(z, secs, total, label)
-    drawCornerBar(z, string.format("%s in %d s", label, secs), secs / total, COLORS.muted)
-  end
-
-  -- Ready field left; right of it the versions on top and below the line
-  -- (warnings in yellow), both to the right edge. While the countdown runs (GO)
-  -- the line stops short of it.
-  local function drawReady(L, z, top, p, st, counting)
-    local bw, bh = L.x(READY_W), L.s(READY_H)
-    local bx, by = L.x(18), top + math.floor((z.h - top - bh) / 2)
-    fillRounded(bx, by, bw, bh, L.s(10), (st.ready == "GO") and COLORS.ok or WARN_COL)
-    local f = L.f.ready
-    local fh = fontH(f)
-    dtext(bx + math.floor(bw / 2), by + math.floor((bh - fh * CAP_H) / 2 - fh * CAP_TOP + 0.5), st.ready,
-          DARK_TEXT, f + CENTER)
-    local tx = bx + bw + L.x(18)
-    local tw = z.w - tx - L.x(18)
-    local ver = getVersion and getVersion()
-    local parts = {}
-    if p.fcInfo then parts[#parts + 1] = p.fcInfo end
-    if ver then parts[#parts + 1] = "EdgeTX " .. ver end
-    btext(tx, by + math.floor(bh * 0.4), cutText(table.concat(parts, ", "), "", tw, L.f.cap), COLORS.muted, L.f.cap)
-    if st.line then
-      if counting then tw = tw - countdownW(L, "Flight page") - L.x(18) end
-      btext(tx, by + bh - L.s(8), cutText(st.line, "", tw, L.f.value),
-            (p.armBlocked or st.lineWarn) and WARN_COL or COLORS.fg, L.f.value)
+    local function drawPreGps(L, x, w, g, st)
+      drawTitle(L, x, "GPS")
+      drawSats(L, x, x + w, g)
+      drawPreCells(L, x, w, { { g.dopKind or "PDOP", g.dop and string.format("%.1f", g.dop) or "--",
+                                g.dop and smallCol(st.dopStage) }, { "FIX", g.fix or "--", smallCol(g.fixLevel) } })
+      drawStatus(L, x, st.gps)
     end
-  end
 
-  VIEW.more = { drawPackList = drawPackList, secsLeft = secsLeft }
-
-  function drawPre(ctx)
-    local w = ctx.w
-    local p, st = w and w.pre, w and w.preStatus
-    if not (p and st) then return end
-    local z = ctx.zone
-    if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
-    local L = flightLayout(z)
-    local view = loadView(w.gpsView)
-    if view and view.pre then view.pre(ctx, L, z) return end
-    local top = L.y(PRE_COLS_H)
-    local c = columns(L, z, w.on, top)
-    lcd.drawFilledRectangle(0, top, z.w, 1, COLORS.rule or COLORS.track)
-    if p.batt and p.batt.packs and c[1] then
-      drawPackList(L, c[1], c[2], p.batt, ctx)
-    else
-      ctx.marqueeRow = nil   -- next selection starts its marquee anew
-      if p.batt and c[1] then drawPreBattery(L, c[1], c[2], p.batt, st) end
+    local function drawPreLink(L, x, w, l, st, linkUp)
+      local right = x + w
+      drawTitle(L, x, l.modLine)
+      if linkUp then drawHeartbeat(right - HEARTBEAT_R, L.y(21) + math.floor(L.s(11) / 2)) end
+      local modeCap, modeVal = modeParts(l.mode)
+      local col = st.lqLevel and levelCol(st.lqLevel) or COLORS.fg
+      drawHero(L, x, right, fmt("%d", l.lq), "%", col, "LQ", modeCap, modeVal)
+      -- red mark at the link core's stage 2 LQ limit
+      drawBar(L, x, w, l.lq, col, l.lqCrit and { { l.lqCrit, CRIT_RGB } } or {}, preRows(L))
+      drawPreCells(L, x, w, { { "RSSI dBm", l, nil, drawRssi }, { txLabel(l), fmt("%d mW", l.tpwr) } })
+      drawStatus(L, x, st.link)
     end
-    if p.gps and c[3] then drawPreGps(L, c[3], c[4], p.gps, st) end
-    if p.link and c[5] then drawPreLink(L, c[5], c[6], p.link, st, w.linkUp) end
-    local fs = w.fs
-    local counting = fs and fs.readySince and w.phase == core.PRE
-    drawReady(L, z, top, p, st, counting)
-    if counting then   -- GO: countdown to the flight page
-      drawCountdown(z, secsLeft(fs.readySince, core.PRE_HOLD_T), core.PRE_HOLD_T / 1000, "Flight page")
+
+    -- Seconds left on a page timer that started at `since` (the core's ms clock,
+    -- getTime() * 10) and runs `total` ms.
+    function secsLeft(since, total)
+      return math.max(0, math.ceil((total - (getTime() * 10 - since)) / 1000))
     end
-  end
-end
 
--- ---------------------------------------------------------------------------
--- Post-flight page: three key figures on top (flight time, used mAh, distance
--- flown), the flight's values per module in the flight page's columns, the
--- alerts with their flight time below and the countdown to the wait page.
--- ---------------------------------------------------------------------------
-local drawPost
-do
-  local POST_KPI_H  = 100   -- key figure strip (design px of the 418 body)
-  local POST_COLS_B = 306   -- columns end here
-  local POST_ROW0, POST_ROW_H = 62, 30   -- first value row (offset in the column), pitch
-  local ALERT_ROW_H = 24
+    -- Countdown at the bottom right (preflight and post-flight page): text left of
+    -- a bar that runs empty. countdownW is the width it takes.
+    function countdownW(L, label)
+      return L.x(CD_BAR_W) + L.s(12) + textW(label .. " in 00 s", SMLSIZE)
+    end
+    function drawCountdown(z, secs, total, label)
+      drawCornerBar(z, string.format("%s in %d s", label, secs), secs / total, COLORS.muted)
+    end
 
-  local function kmText(m) return m and string.format("%.1f", m * U.f / U.big) or "--" end   -- km or mi
-
-  -- One key figure: caption over a big value with a smaller unit, centred on cx.
-  -- cap: text, or { long, short } (the short one when the long one is wider than maxW).
-  local function drawKpi(L, cx, cap, value, unit, col, maxW)
-    local f, uf = L.f.hero, L.f.unit
-    if type(cap) == "table" then cap = textW(cap[1], L.f.cap) <= maxW and cap[1] or cap[2] end
-    -- The caption sits a fixed gap above the number's capitals, so the gap looks
-    -- the same with the big font (800 px) and the smaller one (480 px).
-    local valY = L.y(86)
-    local capY = valY - math.floor(fontH(f) * CAP_H + 0.5) - L.s(14)
-    btext(cx - math.floor(textW(cap, L.f.cap) / 2), capY, cap, COLORS.muted, L.f.cap)
-    local vw = textW(value, f)
-    local uw = unit and (L.s(6) + textW(unit, uf)) or 0
-    local x0 = cx - math.floor((vw + uw) / 2)
-    btext(x0, valY, value, col or COLORS.fg, f)
-    if unit then btext(x0 + vw + L.s(6), valY, unit, col or COLORS.fg, uf) end
-  end
-
-  -- Label left, value right, rows from the column top.
-  -- Label: text, or { long, short } (the short one when the long one does not fit
-  -- beside the value); a label that does not fit at all is left out, the value stays.
-  local function drawRows(L, x, w, rows)
-    for i, row in ipairs(rows) do
-      local base  = L.y(POST_KPI_H + POST_ROW0 + (i - 1) * POST_ROW_H)
-      local label = row[1]
-      local room  = w - textW(row[2], L.f.value) - (row[4] and textW(row[4], L.f.value) or 0) - L.s(6)
-      if type(label) == "table" then
-        label = textW(label[1], L.f.label) <= room and label[1] or label[2]
+    -- Ready field left; right of it the versions on top and below the line
+    -- (warnings in yellow), both to the right edge. While the countdown runs (GO)
+    -- the line stops short of it.
+    local function drawReady(L, z, top, p, st, counting)
+      local bw, bh = L.x(READY_W), L.s(READY_H)
+      local bx, by = L.x(18), top + math.floor((z.h - top - bh) / 2)
+      fillRounded(bx, by, bw, bh, L.s(10), (st.ready == "GO") and COLORS.ok or WARN_COL)
+      local f = L.f.ready
+      local fh = fontH(f)
+      dtext(bx + math.floor(bw / 2), by + math.floor((bh - fh * CAP_H) / 2 - fh * CAP_TOP + 0.5), st.ready,
+            DARK_TEXT, f + CENTER)
+      local tx = bx + bw + L.x(18)
+      local tw = z.w - tx - L.x(18)
+      local ver = getVersion and getVersion()
+      local parts = {}
+      if p.fcInfo then parts[#parts + 1] = p.fcInfo end
+      if ver then parts[#parts + 1] = "EdgeTX " .. ver end
+      btext(tx, by + math.floor(bh * 0.4), cutText(table.concat(parts, ", "), "", tw, L.f.cap), COLORS.muted, L.f.cap)
+      if st.line then
+        if counting then tw = tw - countdownW(L, "Flight page") - L.x(18) end
+        btext(tx, by + bh - L.s(8), cutText(st.line, "", tw, L.f.value),
+              (p.armBlocked or st.lineWarn) and WARN_COL or COLORS.fg, L.f.value)
       end
-      if textW(label, L.f.label) <= room then btext(x, base, label, COLORS.muted, L.f.label) end
-      rtext(x + w, base, row[2], row[3] or COLORS.fg, L.f.value)
-      if row[4] then rtext(x + w - textW(row[2], L.f.value), base, row[4], COLORS.fg, L.f.value) end   -- lead-in, text colour
+    end
+
+    VIEW.more = { drawPackList = drawPackList, secsLeft = secsLeft }
+
+    function drawPre(ctx)
+      local w = ctx.w
+      local p, st = w and w.pre, w and w.preStatus
+      if not (p and st) then return end
+      local z = ctx.zone
+      if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
+      local L = flightLayout(z)
+      local view = loadView(w.gpsView)
+      if view and view.pre then view.pre(ctx, L, z) return end
+      local top = L.y(PRE_COLS_H)
+      local c = columns(L, z, w.on, top)
+      lcd.drawFilledRectangle(0, top, z.w, 1, COLORS.rule or COLORS.track)
+      if p.batt and p.batt.packs and c[1] then
+        drawPackList(L, c[1], c[2], p.batt, ctx)
+      else
+        ctx.marqueeRow = nil   -- next selection starts its marquee anew
+        if p.batt and c[1] then drawPreBattery(L, c[1], c[2], p.batt, st) end
+      end
+      if p.gps and c[3] then drawPreGps(L, c[3], c[4], p.gps, st) end
+      if p.link and c[5] then drawPreLink(L, c[5], c[6], p.link, st, w.linkUp) end
+      local fs = w.fs
+      local counting = fs and fs.readySince and w.phase == core.PRE
+      drawReady(L, z, top, p, st, counting)
+      if counting then   -- GO: countdown to the flight page
+        drawCountdown(z, secsLeft(fs.readySince, core.PRE_HOLD_T), core.PRE_HOLD_T / 1000, "Flight page")
+      end
     end
   end
 
-  local function drawPostColumns(L, c, p)
-    local b, g, l = p.batt, p.gps, p.link
-    if b and c[1] then
-      drawTitle(L, c[1], packTitle(L, c[2], b.name, b.nameShort), POST_KPI_H)
-      local lastV = b.cell and fmt("%.2f V", b.cell) or "--"
-      drawRows(L, c[1], c[2], {
-        { "CHARGE", fmt("%d %%", b.left), smallCol(b.level), fmt("%d %%", b.start) .. " -> " },
-        { { "LAST PER CELL", "LAST CELL" }, lastV, smallCol(b.lastVLevel) },
-        { { "MAX CURRENT", "MAX CURR" }, fmtAmps(b.maxA) },
-        { "PACK CYCLES", b.cycles or "--" },
-      })
-    end
-    if g and c[3] then
-      drawTitle(L, c[3], "GPS", POST_KPI_H)
-      local co = g.coord or function(v) return string.format("%.5f", v) end
-      drawRows(L, c[3], c[4], {
-        { { "MAX DISTANCE", "MAX DIST" }, distText(g.maxDist), smallCol(g.distLevel) },
-        { { "MAX ALTITUDE", "MAX ALT" }, fmt("%d " .. U.len, g.maxAlt), smallCol(g.altLevel) },
-        { { "MAX SPEED", "MAX SPD" }, fmt("%d " .. U.spd, g.maxSpd) },
-        { { "LAST POSITION", "LAST POS" }, g.lat and co(g.lat) or "--" },
-        { "", g.lon and co(g.lon) or "" },
-      })
-    end
-    if l and c[5] then
-      drawTitle(L, c[5], l.modLine, POST_KPI_H)
-      drawRows(L, c[5], c[6], {
-        { { "LOW LINK QUALITY", "LOW LQ" }, fmt("%d %%", l.minLq), smallCol(l.lqStage) },
-        { "MAX RANGELIMIT", fmt("%d %%", l.maxRange), smallCol(l.rangeStage) },
-        { { "MAX TX POWER", "MAX TX PWR" }, fmt("%d mW", l.maxTpwr) },
-        { "RF MODE", l.mode or "--" },
-      })
-    end
-  end
+  -- ---------------------------------------------------------------------------
+  -- Post-flight page: three key figures on top (flight time, used mAh, distance
+  -- flown), the flight's values per module in the flight page's columns, the
+  -- alerts with their flight time below and the countdown to the wait page.
+  -- ---------------------------------------------------------------------------
+  do
+    local POST_KPI_H  = 100   -- key figure strip (design px of the 418 body)
+    local POST_COLS_B = 306   -- columns end here
+    local POST_ROW0, POST_ROW_H = 62, 30   -- first value row (offset in the column), pitch
+    local ALERT_ROW_H = 24
 
-  -- Alerts: newest top left, then down the column and on in the second; six at
-  -- most, the sixth carrying "+N" for the older ones not shown.
-  local function drawAlerts(L, z, p, pad)
-    local top = L.y(POST_COLS_B + 22)
-    local list, n = p.alerts or {}, #(p.alerts or {})
-    btext(pad, top, (n > 6) and ("ALERTS  +" .. (n - 6)) or "ALERTS", COLORS.muted, L.f.label)
-    if n == 0 then
-      btext(pad, L.y(POST_COLS_B + 22 + ALERT_ROW_H), "none", COLORS.muted, L.f.value)
-      return
-    end
-    local colW = math.floor((z.w - 2 * pad) * 0.36)
-    for i = 1, math.min(6, n) do
-      local a = list[n - i + 1]   -- newest first
-      local x = pad + ((i > 3) and colW or 0)
-      local base = L.y(POST_COLS_B + 22 + (((i - 1) % 3) + 1) * ALERT_ROW_H)
-      local t = string.format("%02d:%02d", math.floor(a.t / 60), a.t % 60)
-      btext(x, base, t, COLORS.muted, L.f.value)
-      local tx = x + textW("00:00 ", L.f.value)
-      local text = a.text
-      -- bottom right: ends before the countdown
-      if i == 6 then text = cutText(text, "", z.w - pad - countdownW(L, "Wait page") - L.s(12) - tx, L.f.value) end
-      btext(tx, base, text, levelCol(a.level), L.f.value)
-    end
-  end
+    local function kmText(m) return m and string.format("%.1f", m * U.f / U.big) or "--" end   -- km or mi
 
-  function drawPost(ctx)
-    local w = ctx.w
-    local p = w and w.post
-    if not p then return end
-    local z = ctx.zone
-    if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
-    local L = flightLayout(z)
-    local b, g = p.batt or {}, p.gps or {}
-    local third = math.floor(z.w / 3)
-    -- key figures: text colour, yellow or red only on a problem
-    drawKpi(L, math.floor(third / 2), "FLIGHT TIME", p.time or "--", nil, smallCol(p.timeLevel))
-    drawKpi(L, third + math.floor(third / 2), { "USED CAPACITY", "USED CAP" }, fmt("%d", b.used), "mAh",
-            smallCol(b.level), third - L.s(16))
-    drawKpi(L, 2 * third + math.floor(third / 2), "FLOWN", kmText(g.flown), U.bigU)
-    local kpiB, colsB = L.y(POST_KPI_H), L.y(POST_COLS_B)
-    lcd.drawFilledRectangle(0, kpiB, z.w, 1, COLORS.rule or COLORS.track)
-    lcd.drawFilledRectangle(0, colsB, z.w, 1, COLORS.rule or COLORS.track)
-    local c = columns(L, z, w.on, colsB, kpiB)
-    drawPostColumns(L, c, p)
-    local pad = L.x(18)
-    drawAlerts(L, z, p, pad)
-    -- Countdown to the wait page (demo data brings its own seconds; reopened by stick: from then).
-    local left = p.leftS or secsLeft(w.reviewAt or (w.fs and w.fs.endedAt) or 0, core.ENDED_HOLD_T)
-    drawCountdown(z, left, core.ENDED_HOLD_T / 1000, "Wait page")
+    -- One key figure: caption over a big value with a smaller unit, centred on cx.
+    -- cap: text, or { long, short } (the short one when the long one is wider than maxW).
+    local function drawKpi(L, cx, cap, value, unit, col, maxW)
+      local f, uf = L.f.hero, L.f.unit
+      if type(cap) == "table" then cap = textW(cap[1], L.f.cap) <= maxW and cap[1] or cap[2] end
+      -- The caption sits a fixed gap above the number's capitals, so the gap looks
+      -- the same with the big font (800 px) and the smaller one (480 px).
+      local valY = L.y(86)
+      local capY = valY - math.floor(fontH(f) * CAP_H + 0.5) - L.s(14)
+      btext(cx - math.floor(textW(cap, L.f.cap) / 2), capY, cap, COLORS.muted, L.f.cap)
+      local vw = textW(value, f)
+      local uw = unit and (L.s(6) + textW(unit, uf)) or 0
+      local x0 = cx - math.floor((vw + uw) / 2)
+      btext(x0, valY, value, col or COLORS.fg, f)
+      if unit then btext(x0 + vw + L.s(6), valY, unit, col or COLORS.fg, uf) end
+    end
+
+    -- Label left, value right, rows from the column top.
+    -- Label: text, or { long, short } (the short one when the long one does not fit
+    -- beside the value); a label that does not fit at all is left out, the value stays.
+    local function drawRows(L, x, w, rows)
+      for i, row in ipairs(rows) do
+        local base  = L.y(POST_KPI_H + POST_ROW0 + (i - 1) * POST_ROW_H)
+        local label = row[1]
+        local room  = w - textW(row[2], L.f.value) - (row[4] and textW(row[4], L.f.value) or 0) - L.s(6)
+        if type(label) == "table" then
+          label = textW(label[1], L.f.label) <= room and label[1] or label[2]
+        end
+        if textW(label, L.f.label) <= room then btext(x, base, label, COLORS.muted, L.f.label) end
+        rtext(x + w, base, row[2], row[3] or COLORS.fg, L.f.value)
+        if row[4] then rtext(x + w - textW(row[2], L.f.value), base, row[4], COLORS.fg, L.f.value) end   -- lead-in, text colour
+      end
+    end
+
+    local function drawPostColumns(L, c, p)
+      local b, g, l = p.batt, p.gps, p.link
+      if b and c[1] then
+        drawTitle(L, c[1], packTitle(L, c[2], b.name, b.nameShort), POST_KPI_H)
+        local lastV = b.cell and fmt("%.2f V", b.cell) or "--"
+        drawRows(L, c[1], c[2], {
+          { "CHARGE", fmt("%d %%", b.left), smallCol(b.level), fmt("%d %%", b.start) .. " -> " },
+          { { "LAST PER CELL", "LAST CELL" }, lastV, smallCol(b.lastVLevel) },
+          { { "MAX CURRENT", "MAX CURR" }, fmtAmps(b.maxA) },
+          { "PACK CYCLES", b.cycles or "--" },
+        })
+      end
+      if g and c[3] then
+        drawTitle(L, c[3], "GPS", POST_KPI_H)
+        local co = g.coord or function(v) return string.format("%.5f", v) end
+        drawRows(L, c[3], c[4], {
+          { { "MAX DISTANCE", "MAX DIST" }, distText(g.maxDist), smallCol(g.distLevel) },
+          { { "MAX ALTITUDE", "MAX ALT" }, fmt("%d " .. U.len, g.maxAlt), smallCol(g.altLevel) },
+          { { "MAX SPEED", "MAX SPD" }, fmt("%d " .. U.spd, g.maxSpd) },
+          { { "LAST POSITION", "LAST POS" }, g.lat and co(g.lat) or "--" },
+          { "", g.lon and co(g.lon) or "" },
+        })
+      end
+      if l and c[5] then
+        drawTitle(L, c[5], l.modLine, POST_KPI_H)
+        drawRows(L, c[5], c[6], {
+          { { "LOW LINK QUALITY", "LOW LQ" }, fmt("%d %%", l.minLq), smallCol(l.lqStage) },
+          { "MAX RANGELIMIT", fmt("%d %%", l.maxRange), smallCol(l.rangeStage) },
+          { { "MAX TX POWER", "MAX TX PWR" }, fmt("%d mW", l.maxTpwr) },
+          { "RF MODE", l.mode or "--" },
+        })
+      end
+    end
+
+    -- Alerts: newest top left, then down the column and on in the second; six at
+    -- most, the sixth carrying "+N" for the older ones not shown.
+    local function drawAlerts(L, z, p, pad)
+      local top = L.y(POST_COLS_B + 22)
+      local list, n = p.alerts or {}, #(p.alerts or {})
+      btext(pad, top, (n > 6) and ("ALERTS  +" .. (n - 6)) or "ALERTS", COLORS.muted, L.f.label)
+      if n == 0 then
+        btext(pad, L.y(POST_COLS_B + 22 + ALERT_ROW_H), "none", COLORS.muted, L.f.value)
+        return
+      end
+      local colW = math.floor((z.w - 2 * pad) * 0.36)
+      for i = 1, math.min(6, n) do
+        local a = list[n - i + 1]   -- newest first
+        local x = pad + ((i > 3) and colW or 0)
+        local base = L.y(POST_COLS_B + 22 + (((i - 1) % 3) + 1) * ALERT_ROW_H)
+        local t = string.format("%02d:%02d", math.floor(a.t / 60), a.t % 60)
+        btext(x, base, t, COLORS.muted, L.f.value)
+        local tx = x + textW("00:00 ", L.f.value)
+        local text = a.text
+        -- bottom right: ends before the countdown
+        if i == 6 then text = cutText(text, "", z.w - pad - countdownW(L, "Wait page") - L.s(12) - tx, L.f.value) end
+        btext(tx, base, text, levelCol(a.level), L.f.value)
+      end
+    end
+
+    function drawPost(ctx)
+      local w = ctx.w
+      local p = w and w.post
+      if not p then return end
+      local z = ctx.zone
+      if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
+      local L = flightLayout(z)
+      local b, g = p.batt or {}, p.gps or {}
+      local third = math.floor(z.w / 3)
+      -- key figures: text colour, yellow or red only on a problem
+      drawKpi(L, math.floor(third / 2), "FLIGHT TIME", p.time or "--", nil, smallCol(p.timeLevel))
+      drawKpi(L, third + math.floor(third / 2), { "USED CAPACITY", "USED CAP" }, fmt("%d", b.used), "mAh",
+              smallCol(b.level), third - L.s(16))
+      drawKpi(L, 2 * third + math.floor(third / 2), "FLOWN", kmText(g.flown), U.bigU)
+      local kpiB, colsB = L.y(POST_KPI_H), L.y(POST_COLS_B)
+      lcd.drawFilledRectangle(0, kpiB, z.w, 1, COLORS.rule or COLORS.track)
+      lcd.drawFilledRectangle(0, colsB, z.w, 1, COLORS.rule or COLORS.track)
+      local c = columns(L, z, w.on, colsB, kpiB)
+      drawPostColumns(L, c, p)
+      local pad = L.x(18)
+      drawAlerts(L, z, p, pad)
+      -- Countdown to the wait page (demo data brings its own seconds; reopened by stick: from then).
+      local left = p.leftS or secsLeft(w.reviewAt or (w.fs and w.fs.endedAt) or 0, core.ENDED_HOLD_T)
+      drawCountdown(z, left, core.ENDED_HOLD_T / 1000, "Wait page")
+    end
   end
 end
 
@@ -2386,7 +2390,8 @@ do
     local num = table.concat(nums, "+")
     local L = flightLayout(z)
     if z.w < 460 then
-      return { line = "Suggested: " .. first.name .. " " .. num .. ", rested " .. restText(last.days), L = L }
+      local rest = (last.days and "rested " or "") .. restText(last.days)   -- "never flown" alone
+      return { line = "Suggested: " .. first.name .. " " .. num .. ", " .. rest, L = L }
     end
     local then_ = {}
     for i, r in ipairs(v.rows) do
@@ -2729,7 +2734,8 @@ local function drawPacks(ctx)
   local L = flightLayout(z)
   local x0, right = L.x(18), z.w - L.x(18)
   drawTitle(L, x0, "PACKS")
-  local hintY = drawStickHint(z, { left = "Exit", hold = ctx.w.waitHold, stick = ctx.w.stick, armed = ctx.w.closeArmed })
+  local hintY = drawStickHint(z, { left = "Exit", hold = ctx.w.waitHold, stick = ctx.w.stick, ele = ctx.w.stickEle,
+                                   armed = ctx.w.closeArmed })   -- the elevator scrolls here
   local nf, lf = L.f.value, L.f.label
   local hy = L.y(48)
   local top = hy + fontH(lf) + L.s(8)

@@ -1,8 +1,8 @@
-# edgetx-flight-wingman
+# Flight Wingman _(edgetx-flight-wingman)_
 
-![edgetx-flight-wingman: EdgeTX Lua widget for battery, link and GPS on one screen](docs/banner.png)
+![Flight Wingman: EdgeTX Lua widget for battery, link and GPS on one screen](docs/banner.png)
 
-Flight Wingman brings **battery, radio link and the way home together on one screen**: a full-screen EdgeTX widget that shows the right page for each phase of a flight, from plugging in the battery to finding the model after a crash. It builds on [Lipo Nanny](https://github.com/Mariator-pro/edgetx-lipo-nanny), [Link Sentinel](https://github.com/Mariator-pro/elrs-link-sentinel) and [GPS Homer](https://github.com/Mariator-pro/edgetx-gps-homer) and ships with all three.
+EdgeTX Lua widget that brings battery, link and the way home together on one screen, with a page for each phase of the flight.
 
 [![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](LICENSE)
 [![EdgeTX](https://img.shields.io/badge/EdgeTX-%E2%89%A5%202.11-brightgreen)](https://edgetx.org)
@@ -13,37 +13,26 @@ Flight Wingman brings **battery, radio link and the way home together on one scr
 
 ---
 
-## 📑 Table of Contents
+## 📚 Table of Contents
 
+- [🎯 What it does](#-what-it-does)
 - [📋 Compatibility](#-compatibility)
-- [🎯 What is it for?](#-what-is-it-for)
 - [🧰 Requirements](#-requirements)
-- [📥 Installation](#-installation)
-- [⚙️ Customizing](#️-customizing)
+- [📥 Install](#-install)
+- [✨ Usage](#-usage)
+- [⚙️ Configuration](#️-configuration)
 - [🛠️ Troubleshooting](#️-troubleshooting)
+- [💾 Your data](#-your-data)
+- [📖 More documentation](#-more-documentation)
 - [🤝 Contributing](#-contributing)
 - [⚠️ Disclaimer](#️-disclaimer)
 - [📄 License](#-license)
 
 ---
 
-## 📋 Compatibility
+## 🎯 What it does
 
-> [!CAUTION]
-> **Testing is not finished yet.** The project is in an early stage and has not been through all real-flight tests. Feedback on how the individual functions behave on your setup is very welcome, please [open an issue](../../issues).
-
-| Component | Minimum Version | Tested On | Test Hardware |
-|-----------|-----------------|-----------|---------------|
-| EdgeTX    | v2.11           | v2.12.4   | Radiomaster TX15, Radiomaster TX16S MK3 |
-| ExpressLRS| v4.0.0          | v4.1.0    | Radiomaster RP1 V2, RP3 V2, RP4TD |
-
-> Battery, link and GPS work exactly as in the three single projects, so their compatibility notes apply here too: [Lipo Nanny](https://github.com/Mariator-pro/edgetx-lipo-nanny/blob/main/docs/compatibility.md), [Link Sentinel](https://github.com/Mariator-pro/elrs-link-sentinel/blob/main/docs/compatibility.md), [GPS Homer](https://github.com/Mariator-pro/edgetx-gps-homer/blob/main/docs/compatibility.md).
->
-> Flight Wingman itself reads the flight mode (`FM`) from the flight controller to tell when the model is armed. Betaflight and INAV also report arming blocks and board info over MSP; ArduPilot works without them.
-
----
-
-## 🎯 What is it for?
+Flight Wingman brings **battery, radio link and the way home together on one screen**: a full-screen EdgeTX widget that shows the right page for each phase of a flight, from plugging in the battery to finding the model after a crash. It builds on [Lipo Nanny](https://github.com/Mariator-pro/edgetx-lipo-nanny), [Link Sentinel](https://github.com/Mariator-pro/elrs-link-sentinel) and [GPS Homer](https://github.com/Mariator-pro/edgetx-gps-homer) and ships with all three.
 
 Three widgets side by side share a small screen, yet each phase of a flight needs different values. Flight Wingman sorts by phase instead of by topic: before take-off it answers *"Am I ready to go?"*, in flight *"Do I have to react now?"*, after landing *"Did everything go well?"* and after a crash *"Where is the model?"*.
 
@@ -77,6 +66,22 @@ The two fields in the header show the flight controller's state on every page:
 
 ---
 
+## 📋 Compatibility
+
+> [!CAUTION]
+> **Testing is not finished yet.** The project is in an early stage and has not been through all real-flight tests. Feedback on how the individual functions behave on your setup is very welcome, please [open an issue](../../issues).
+
+| Component | Minimum Version | Tested On | Test Hardware |
+|-----------|-----------------|-----------|---------------|
+| EdgeTX    | v2.11           | v2.12.4   | Radiomaster TX15, Radiomaster TX16S MK3 |
+| ExpressLRS| v4.0.0          | v4.1.0    | Radiomaster RP1 V2, RP3 V2, RP4TD |
+
+> Battery, link and GPS work exactly as in the three single projects, so their compatibility notes apply here too: [Lipo Nanny](https://github.com/Mariator-pro/edgetx-lipo-nanny/blob/main/docs/compatibility.md), [Link Sentinel](https://github.com/Mariator-pro/elrs-link-sentinel/blob/main/docs/compatibility.md), [GPS Homer](https://github.com/Mariator-pro/edgetx-gps-homer/blob/main/docs/compatibility.md).
+>
+> Flight Wingman itself reads the flight mode (`FM`) from the flight controller to tell when the model is armed. Betaflight and INAV also report arming blocks and board info over MSP; ArduPilot works without them.
+
+---
+
 ## 🧰 Requirements
 
 - A **color-display radio** running **EdgeTX 2.11 or newer** (800×480 and 480×272/320 screens).
@@ -86,7 +91,7 @@ The two fields in the header show the flight controller's state on every page:
 
 ---
 
-## 📥 Installation
+## 📥 Install
 
 ### 1. Copy the files to the SD card
 
@@ -132,7 +137,9 @@ The sound files always live under `/SOUNDS/en/SCRIPTS/`, no matter which languag
 
 Open **SYS → Tools → Apps → Flight Bag** and set up battery, link and GPS (at least one battery profile and the model settings). An icon with a warning sign tells you what is still missing. All pages and rows, including Wingman's own settings (**Models → Show in Wingman**, **Display**), are described in the [Flight Bag guide](docs/flightbag.md).
 
-### 4. Try it out
+---
+
+## ✨ Usage
 
 - Plug in the battery: the preflight page shows battery, GPS and link. Pick the pack if several fit, the same way as in [Lipo Nanny](https://github.com/Mariator-pro/edgetx-lipo-nanny/blob/main/docs/usage.md). Once everything is ready, the field shows `GO` and a bar counts down 15 s to the flight page; arming switches at once.
 - Unplug the battery after the flight: the post-flight page shows flight time, used capacity, distance, each column's extremes and the flight's alerts for 30 s.
@@ -149,7 +156,7 @@ Touch and keys don't reach a widget in App mode, so Flight Wingman uses the stic
 
 ---
 
-## ⚙️ Customizing
+## ⚙️ Configuration
 
 All settings are made in **Flight Bag**, the settings tool shared by Lipo Nanny, Link Sentinel, GPS Homer and Flight Wingman (**SYS → Tools → Apps → Flight Bag**). Thresholds, sounds, vibration and display options are set there; after **Save** they apply within a few seconds, no restart needed. Every page and row is described in the [Flight Bag guide](https://github.com/Mariator-pro/edgetx-flight-wingman/blob/main/docs/flightbag.md).
 
@@ -165,6 +172,19 @@ All settings are made in **Flight Bag**, the settings tool shared by Lipo Nanny,
 
 ---
 
+## 💾 Your data
+
+Flight Wingman and the three projects keep their settings in a `config.lua` in their folder on the SD card (`/SCRIPTS/WINGMAN/`, `/SCRIPTS/LIPONY/`, `/SCRIPTS/SNTNL/`, `/SCRIPTS/GPSHOMER/`), written by Flight Bag when you save. Wingman also stores the flight controller's modes per model there for the switch page. Lipo Nanny keeps each pack's cycles, used capacity and last flight date in its `config.lua`; GPS Homer keeps the last flights with position, date, time and model in `/SCRIPTS/GPSHOMER/flights.lua`. Nothing leaves the radio.
+
+---
+
+## 📖 More documentation
+
+- [Flight Bag guide](docs/flightbag.md): every page and row of the settings tool.
+- [Flight Wingman in action](docs/in-action.md): the pages in motion, from the ready check to warnings and the search.
+
+---
+
 ## 🤝 Contributing
 
 Found a bug or have an idea for an improvement? Please [open an issue](../../issues) on GitHub. Pull requests are welcome too. Changes to battery, link or GPS logic belong in the matching single project.
@@ -173,10 +193,10 @@ Found a bug or have an idea for an improvement? Please [open an issue](../../iss
 
 ## ⚠️ Disclaimer
 
-This project is provided **as is** and is meant as an additional aid only. It does **not** replace careful flying within visual range, your own judgement, your own battery management, GPS rescue on the flight controller, or the safety mechanisms of your transmitter and receiver. Always be ready to react manually. Use at your own risk.
+This project is provided **as is** and is meant as an additional aid only. It does **not** replace careful flying within visual range, your own judgement, your own battery management, GPS rescue on the flight controller, or the safety mechanisms of your radio and receiver. Always be ready to react manually. Use at your own risk.
 
 ---
 
 ## 📄 License
 
-Released under the [GNU General Public License v2.0](LICENSE).
+GPL-2.0-only, © Mariator-pro. See [LICENSE](LICENSE).

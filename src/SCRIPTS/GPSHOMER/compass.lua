@@ -236,7 +236,7 @@ local ALERTS = {
 -- What the compass shows and the text under it, the same on both widgets.
 -- d = { gpsState, noHome, atHome, alert, courseValid, estimated, rel, sector,
 -- bearing }; estimated (nose from yaw while hovering) puts "~" before the hint.
--- Returns kind ("ring": ring without arrow before home; "house": ring with the
+-- Returns kind ("ring": ring without arrow before home or a fix; "house": ring with the
 -- house on the home point; "arrow": the compass with arrow) and the label
 -- { cap ("HOME" or nil), text, short (for little room), ref (widest text of its
 -- kind, so the slot never shifts), col ("muted", "fg", "warn", "crit") }.
@@ -244,6 +244,9 @@ function C.label(d, P)
   if d.gpsState == "READY" then
     if d.noHome then return "ring", { text = "NO HOME", short = "NO HOME", ref = "NO HOME", col = "crit" } end
     return "ring", { text = "READY TO FLY", short = "READY", ref = "READY TO FLY", col = "muted" }
+  end
+  if d.gpsState == "ACQUIRING" then   -- no stable fix yet: no direction home to show
+    return "ring", { text = "NO FIX", short = "NO FIX", ref = "NO FIX", col = "muted" }
   end
   local a = ALERTS[d.alert or ""]
   if d.atHome then
