@@ -1950,6 +1950,7 @@ local mascot, drawBubble, drawWait
 do
   local ctx_packName, ctx_packSince   -- the card's scrolling name restarts with a new name
   local cardOf, cardZone, cardLay      -- packCard's last result, for its view and zone
+  local tileZone, tileLay              -- imageTile's last result, for its zone
   local WAIT_TITLE = "LOOKING FOR THE MODEL"
   local WAIT_SUB   = "No telemetry yet"
   local ROCK_T, ARC_T, BLINK_T = 500, 180, 500   -- periods in getTime ticks
@@ -2381,6 +2382,11 @@ do
   -- beside it), else one line below the status. Design px for 800 x 480.
   -- packCard measures (nil without a suggestion), drawPackCard draws: the wait
   -- page centres the mascot between the menu and the card.
+  -- Card name font: one size below the value font; card height with n rows.
+  local function cardNameFont(L) return (L.f.value == 0) and SMLSIZE or (TINSIZE or SMLSIZE) end
+  local function cardHeight(L, nf, n)
+    return L.s(10) + fontH(SMLSIZE) + L.s(6) + fontH(nf) + L.s(8) + 1 + L.s(8) + n * (fontH(SMLSIZE) + L.s(2)) + L.s(8)
+  end
   local function packCard(z, v)
     local picks = pickedRows(v)
     if #picks == 0 then return nil end
@@ -2397,8 +2403,7 @@ do
     for i, r in ipairs(v.rows) do
       if not r.pick and #then_ < 3 then then_[#then_ + 1] = "#" .. r.pos end
     end
-    -- the name one size below the value font
-    local nf = (L.f.value == 0) and SMLSIZE or (TINSIZE or SMLSIZE)
+    local nf = cardNameFont(L)
     local tf, vf, lf, big = SMLSIZE, SMLSIZE, L.f.label, MIDSIZE
     local pad, gap = L.s(14), L.s(8)
     local rows = { { "RESTED", restText(last.days), "fg" }, { "CYCLES", table.concat(cyc, "/"), "fg" } }
@@ -2408,9 +2413,18 @@ do
     local numW = textW(num, big)
     local w = math.max(L.s(252), numW + labW + valW + 2 * pad + 2 * gap, textW("SUGGESTED PACK", tf) + 2 * pad + L.s(16))
     local rh = fontH(vf) + L.s(2)
-    local h = L.s(10) + fontH(tf) + L.s(6) + fontH(nf) + L.s(8) + 1 + L.s(8) + #rows * rh + L.s(8)
+    local h = cardHeight(L, nf, #rows)
     return { L = L, x = z.w - L.s(12) - w, y = HDR_H + L.s(12), w = w, h = h, first = first, num = num, rows = rows,
              tf = tf, nf = nf, vf = vf, lf = lf, big = big, pad = pad, gap = gap, rh = rh, numW = numW, labW = labW }
+  end
+
+  -- Model image tile without a card: at the card's place, as large as a
+  -- narrowest card with three rows; nil on narrow zones (the card is a line there).
+  local function imageTile(z)
+    if z.w < 460 then return nil end
+    local L = flightLayout(z)
+    local w = L.s(252)
+    return { L = L, x = z.w - L.s(12) - w, y = HDR_H + L.s(12), w = w, h = cardHeight(L, cardNameFont(L), 3), pad = L.s(14) }
   end
 
   local function drawPackCard(c, railW, cx, lineY, zh, y)
@@ -2465,19 +2479,22 @@ do
     local v = ctx.w and ctx.w.packs
     if v ~= cardOf or z.w .. "x" .. z.h ~= cardZone then cardOf, cardZone, cardLay = v, z.w .. "x" .. z.h, v and packCard(z, v) end
     local card = cardLay
-    local right = (card and card.x) or z.w
-    -- Above the card a tile with the model's image, unless the image already
-    -- stands in for the mascot; only when both fit one above the other.
-    local tileBmp = card and not card.line and ctx.w.mascot ~= "model" and modelImage(ctx.w.modelImage)
-    local tileY, cardY = nil, card and card.y
-    if tileBmp then
+    -- A tile with the model's image at the top right, unless the image already
+    -- stands in for the mascot: above the card (only when both fit one above
+    -- the other) or alone in its place.
+    local tileBmp = ctx.w and ctx.w.mascot ~= "model" and modelImage(ctx.w.modelImage)
+    local tile, cardY = nil, card and card.y
+    if tileBmp and card then
       local tgap = card.L.s(10)
-      if card.y + 2 * card.h + tgap <= z.h - card.L.s(6) then
-        tileY, cardY = card.y, card.y + card.h + tgap
-      else
-        tileBmp = nil
+      if not card.line and card.y + 2 * card.h + tgap <= z.h - card.L.s(6) then
+        tile = { x = card.x, y = card.y, w = card.w, h = card.h, pad = card.pad, L = card.L }
+        cardY = card.y + card.h + tgap
       end
+    elseif tileBmp then
+      if z.w .. "x" .. z.h ~= tileZone then tileZone, tileLay = z.w .. "x" .. z.h, imageTile(z) end
+      tile = tileLay
     end
+    local right = (card and card.x) or (tile and tile.x) or z.w
     -- Designed for 480 x 272; beside the menu only the mascot (150 wide plus
     -- margins) has to fit, so the menu does not shrink it.
     local k = math.min(bodyH / 227, z.w / 480, (right - railW) / 190)
@@ -2503,7 +2520,7 @@ do
     local tx = cx - math.floor(textW(title .. "...", BOLD) / 2)
     dtext(tx, ty, title .. string.rep(".", math.floor(t / 50) % 4), COLORS.fg, BOLD)
     dtext(cx, ty + th, (ctx.w and ctx.w.waitSub) or WAIT_SUB, COLORS.muted, SMLSIZE + CENTER)
-    if tileBmp then drawImageTile(tileBmp, card.x, tileY, card.w, card.h, card.pad, card.L.s(2)) end
+    if tile then drawImageTile(tileBmp, tile.x, tile.y, tile.w, tile.h, tile.pad, tile.L.s(2)) end
     if card then drawPackCard(card, railW, cx, ty + th + sh + math.floor(4 * k + 0.5), z.h, cardY) end
     if menu then drawMenu(z, ctx.w, menu) end
   end
