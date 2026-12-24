@@ -31,8 +31,8 @@
 local M = {}
 -- Single source of the version: the settings tool reads VERSION, API and
 -- CONFIG_PATH as text from the head of this file (keep them near the top).
-M.VERSION = "1.3.2"
-M.API     = { 1, 2 }
+M.VERSION = "1.3.3"
+M.API     = { 1, 3 }
 M.CONFIG_PATH = "/SCRIPTS/GPSHOMER/config.lua"
 -- API is the interface version for scripts that load this core: { breaking, additive }.
 -- Adding an exported function or field bumps the second number; changing or
@@ -44,7 +44,7 @@ M.CONFIG_PATH = "/SCRIPTS/GPSHOMER/config.lua"
 -- ---------------------------------------------------------------------------
 
 -- Telemetry sensor names (Betaflight + ELRS over CRSF). Hard-coded (no
--- auto-discovery in V1); the widget/tool never name a sensor themselves.
+-- auto-discovery); the widget/tool never name a sensor themselves.
 M.SENSORS = {
   gps  = "GPS",
   sats = "Sats",
@@ -86,19 +86,19 @@ M.SOUND_KEYS     = { "ready", "fix", "lost", "rec", "alt", "dist" }
 -- (via the tool / config.lua); the rest are fixed core constants (PC edit only).
 -- Times are in SECONDS (converted to ms at each comparison), TICK_MS is in ms.
 M.PARAMS = {
-  HOME_MIN_SATS  = 6,      -- FR-6: min. sats for the home set   (config: homeMinSats)
+  HOME_MIN_SATS  = 6,      -- min. sats for the home set   (config: homeMinSats)
   AUDIO           = true,  -- Play announcements at all (false = every sound off; config: audio)
   HAPTIC          = false, -- Vibrate alongside an event sound (opt-in; config: haptic)
   HAPTIC_STRENGTH = 2,     -- Pulse-length tier: 1 = soft, 2 = normal, 3 = strong
   UNITS           = "metric", -- display units: "metric" (m, km/h) or "imperial" (ft, mph); the radio's setting, see below
   MAX_ALT         = 0,     -- announce once above this altitude over home, 0 = off (sensor units); config: maxAlt
-  MAX_ALT_HYST    = 10,    -- must drop this far below MAX_ALT before it can announce again
+  MAX_ALT_HYST    = 5,     -- must drop this far below MAX_ALT before it can announce again
   MAX_DIST        = 0,     -- announce once farther than this from home, 0 = off (m or ft per UNITS); config: maxDist
-  MAX_DIST_HYST   = 100,   -- must come this much closer than MAX_DIST before it can announce again
+  MAX_DIST_HYST   = 50,    -- must come this much closer than MAX_DIST before it can announce again
   DOP_POLL_T      = 1,     -- MSP request interval on the ground (s)
   DOP_STALE_T     = 3,     -- a DOP older than this is not shown (s)
   DOP_GIVE_UP_T   = 10,    -- no reply at all this long after the first request on this link: give up (s)
-  COURSE_MIN_SPD = 6,      -- FR-10: km/h below which the GPS course is not usable
+  COURSE_MIN_SPD = 6,      -- km/h below which the GPS course is not usable
   COURSE_HYST    = 1,      -- km/h either side of COURSE_MIN_SPD before the course flips
   COURSE_HOLD_T  = 1,      -- speed must stay beyond the hysteresis band this long (s)
   YAW_LEARN_SPD  = 25,     -- yaw offset: learnt only at this speed or more (km/h)
@@ -113,10 +113,10 @@ M.PARAMS = {
   FLOWN_JUMP_M   = 1000,   -- a step longer than this is a GPS glitch and not counted (m)
   TRACK_STEP_M   = 20,     -- flight track: a point once this far from the last one (m)
   TRACK_MAX      = 50,     -- flight track: points kept, the oldest go first (about the last 1 km)
-  FIX_LOSS_T     = 3,      -- NFR-4: fix-loss debounce (s)
+  FIX_LOSS_T     = 3,      -- fix-loss debounce (s)
   AHEAD_DEG      = 15,     -- |rel| <= this -> "ahead"
   BEHIND_DEG     = 165,    -- |rel| >= this -> "behind"
-  TICK_MS        = 100,    -- NFR-1: 10 Hz update throttle (ms)
+  TICK_MS        = 100,    -- 10 Hz update throttle (ms)
 }
 
 -- playHaptic pulse length per strength tier, and pulses per event: GPS lost
@@ -482,7 +482,8 @@ end
 -- io.open "w" does NOT truncate on some EdgeTX/SD builds, so a shorter write
 -- would leave the old tail behind -- pad with trailing newlines (valid after
 -- the returned table) up to the old length. Pcall-wrapped so a full or
--- read-only SD card never raises.
+-- read-only SD card never raises; io.write reports a full card by returning nil
+-- and an error, then the old content goes back.
 function M.writeFile(path, content)
   local old = M.readFile(path)
   if old and #old > #content then
@@ -490,9 +491,17 @@ function M.writeFile(path, content)
   end
   local ok, f = pcall(io.open, path, "w")
   if not ok or not f then return false end
-  local wok = pcall(io.write, f, content)
+  local wok, res, err = pcall(io.write, f, content)
   pcall(io.close, f)
-  return wok == true
+  if wok and (res or not err) then return true end
+  if old then
+    ok, f = pcall(io.open, path, "w")
+    if ok and f then
+      pcall(io.write, f, old)
+      pcall(io.close, f)
+    end
+  end
+  return false
 end
 
 -- Logged flights, newest first. A missing, unparsable or foreign-schema file
@@ -628,16 +637,31 @@ function M.factoryReset()
   return M.clearFlights() and ok
 end
 
--- Re-reads the config at most every CONFIG_POLL_MS and applies it when its
+-- Size and time of a file as text, nil when missing or unknown (no fstat).
+local function fileStamp(path)
+  if not fstat then return nil end
+  local ok, st = pcall(fstat, path)
+  local t = ok and type(st) == "table" and st.time
+  if type(t) ~= "table" then return nil end
+  return table.concat({ st.size, t.year, t.mon, t.day, t.hour, t.min, t.sec }, " ")
+end
+
+-- Checks the config at most every CONFIG_POLL_MS and applies it when its
 -- generation changed (or it appeared / went away), so a change made in the
--- settings tool takes effect without a model reload.
+-- settings tool takes effect without a model reload. The file is only read when
+-- its stamp changed, and once more on the next check: FAT times have 2 s steps,
+-- a second save in the same step looks the same. Without a stamp or after a
+-- failed read it is read on every check.
 local CONFIG_POLL_MS = 5000
-local configGen, configPollAt
+local configGen, configPollAt, configStamp, configSettled
 function M.pollConfig(now)
   now = now or getTime() * 10
   if configPollAt and now - configPollAt < CONFIG_POLL_MS then return end
   configPollAt = now
+  local stamp = fileStamp(M.CONFIG_PATH)
+  if stamp and configSettled and stamp == configStamp then return end
   local cfg, kind = M.loadConfig()
+  configSettled, configStamp = cfg ~= nil and stamp == configStamp, stamp
   -- damaged or wrong version: defaults stay in use, but it is a setup error
   M.configDamaged = (kind == "parse" or kind == "schema")
   local gen = cfg and cfg.generation or false
@@ -689,6 +713,7 @@ end
 -- The sensors the script cannot work without (the GPS frame).
 -- Alt is optional: without it there is no altitude and no Max altitude warning.
 local REQUIRED = { "gps", "sats", "gspd", "hdg" }
+local COMPASS_CHECK_MS = 5000   -- setupIssues: is the compass file there
 
 -- Setup problems that need no telemetry, as { id = ..., <values> } (the settings
 -- tool lists them; a widget only shows that there is one): required sensors not
@@ -699,12 +724,17 @@ function M.setupIssues(state)
   local out = {}
   if M.configDamaged then out[1] = { id = "damaged" } end   -- defaults in use
   -- The compass drawing (also loaded by other widgets) ships with the core.
-  local ok, st = pcall(function() return fstat and fstat(M.COMPASS_PATH) end)
-  if fstat and ok and not st then
+  -- Looked up at most every COMPASS_CHECK_MS: callers ask about once a second.
+  local now = nowMs()
+  if not state.compassAt or now - state.compassAt >= COMPASS_CHECK_MS then
+    local ok, st = pcall(function() return fstat and fstat(M.COMPASS_PATH) end)
+    state.compassAt, state.compassGone = now, fstat and ok and not st
+  end
+  if state.compassGone then
     out[#out + 1] = { id = "compassMissing" }
     out[#out + 1] = { id = "reinstall" }
   end
-  local has = sensorsPresent(state, M.SENSORS, nowMs(), SENSOR_CHECK_MS)
+  local has = sensorsPresent(state, M.SENSORS, now, SENSOR_CHECK_MS)
   local missing = {}
   for _, k in ipairs(REQUIRED) do
     if not has[k] then missing[#missing + 1] = M.SENSORS[k] end
@@ -1031,6 +1061,11 @@ function M.handleFrame(state, cmd, data, now)
   end
 end
 
+-- DOP requests go on: on the ground before the flight, not given up, no ArduPilot.
+local function dopPolling(state)
+  return state.dopGround and not state.dopGaveUp and state.fcKind ~= "AP"
+end
+
 -- One DOP step per tick: send the next MSP request when due. Requests stop when
 -- no reply came DOP_GIVE_UP_T after the first one on this link, or after a reply
 -- without the DOP field (ArduPilot does not answer MSP, older firmware lacks the
@@ -1045,8 +1080,7 @@ local function pollDop(state, ground, now)
   if state.dopFirstAt and not state.dopAnswered and now - state.dopFirstAt >= P.DOP_GIVE_UP_T * 1000 then
     state.dopGaveUp, state.dopWaiting = true, false
   end
-  local active = ground and not state.dopGaveUp and state.fcKind ~= "AP"
-  if active and crossfireTelemetryPush
+  if dopPolling(state) and crossfireTelemetryPush
      and (state.dopSentAt == nil or now - state.dopSentAt >= P.DOP_POLL_T * 1000)
      and not (state.mspPauseUntil and now < state.mspPauseUntil)
      and crossfireTelemetryPush() then   -- nil: no CRSF module, false: buffer busy
@@ -1059,10 +1093,13 @@ local function pollDop(state, ground, now)
 end
 
 -- For another script sharing the MSP channel: true while no DOP reply is
--- outstanding and the next DOP request is at least 0.5 s away (now in ms).
+-- outstanding and the next DOP request, if one follows, is at least 0.5 s away
+-- (now in ms). A reply missing for DOP_POLL_T counts as lost.
 function M.mspFree(state, now)
-  if state.dopWaiting then return false end
-  return not (state.dopGround and state.dopSentAt and now - state.dopSentAt > M.PARAMS.DOP_POLL_T * 1000 - 500)
+  if not state.dopSentAt then return true end
+  local age, poll = now - state.dopSentAt, M.PARAMS.DOP_POLL_T * 1000
+  if state.dopWaiting and age < poll then return false end
+  return not (dopPolling(state) and age > poll - 500)
 end
 
 -- Holds the DOP requests until untilMs (a long reply of another script must not
@@ -1161,7 +1198,7 @@ end
 -- ---------------------------------------------------------------------------
 
 -- Reset the whole per-flight state. Called for a fresh instance and on a
--- reconnect / ENDED-timeout (a reconnect counts as a new flight, FR-12). It does
+-- reconnect / ENDED-timeout (a reconnect counts as a new flight). It does
 -- NOT touch the flight phase (flightPhase owns it). Note this DROPS the last
 -- position, so it must never run on the FLIGHT->ENDED transition (which freezes
 -- the position for the ENDED screen).
@@ -1257,11 +1294,9 @@ local function gpsStateOf(state)
 end
 
 -- Fix for the preflight check from an evaluate result: "ready" (stable fix),
--- "settling" (fix, not stable yet) or "nofix".
-function M.fixState(r)
-  if r.gpsState == "READY" or r.gpsState == "HOME" then return "ready" end
-  return r.fixLost and "nofix" or "settling"
-end
+-- "settling" (fix, not stable yet) or "nofix". Not debounced, unlike gpsState
+-- and fixLost: a lost fix shows at once, also with home set.
+function M.fixState(r) return r.fixStage or "nofix" end
 
 -- Preflight check met: fix ready and DOP good (DOP only known on the ground).
 local function preflightMet(r)
@@ -1301,7 +1336,7 @@ function M.evaluate(state, snap, now)
   if event == "end" or event == "lost" then resetMsp(state) end
   if event == "end" then
     -- Armed before the gap: link failure, the flight goes on when the link is
-    -- back. Disarmed or unknown: the flight is over. Position frozen (FR-13).
+    -- back. Disarmed or unknown: the flight is over. Position frozen.
     if not state.linkFailure then state.disarmSeen = nil end
     if state.homeSet and state.lastLat and state.lastLon then
       pcall(M.logFlight, state.lastLat, state.lastLon)
@@ -1312,7 +1347,7 @@ function M.evaluate(state, snap, now)
   elseif event == "over" then
     state.disarmSeen = nil   -- hold elapsed: the flight's values stay until the next link
   elseif event == "new" then
-    M.resetFlight(state)     -- a return of telemetry is a NEW flight (FR-12)
+    M.resetFlight(state)     -- a return of telemetry is a NEW flight
   end
   result.phase = phase
 
@@ -1338,20 +1373,17 @@ function M.evaluate(state, snap, now)
             and snap.sats ~= nil
             and snap.sats >= P.HOME_MIN_SATS
 
+  -- Stabilisation must be uninterrupted.
+  if not fixOk then state.fixOkSince = nil elseif not state.fixOkSince then state.fixOkSince = now end
+  local fixStable = fixOk and (now - state.fixOkSince) >= P.HOME_STABLE_T * 1000
+  result.fixStage = (fixStable and "ready") or (fixOk and "settling") or "nofix"
+
   -- INAV home reset: "HRST" comes for a few frames, act on its first one.
   local homeReset = snap.homeReset and not state.lastHomeReset and fixOk
   state.lastHomeReset = snap.homeReset or false
 
   -- ---- home not yet set (ACQUIRING / READY) ----
   if not state.homeSet then
-    -- Stabilisation must be uninterrupted.
-    if fixOk then
-      if not state.fixOkSince then state.fixOkSince = now end
-    else
-      state.fixOkSince = nil
-    end
-    local fixStable = fixOk and (now - state.fixOkSince) >= P.HOME_STABLE_T * 1000
-
     local function setHome(lat, lon, alt)
       state.homeSet = true
       if lat then
@@ -1635,9 +1667,9 @@ M.LOG_SENSORS = { "GHst" }
 
 -- Reason of the current warning: 3 GPS fix lost, 2 over the max distance,
 -- 1 over the max altitude, 0 none (the first that applies); -1 when there is
--- nothing to judge (no telemetry, a GPS sensor missing, no stable fix yet).
+-- nothing to judge (no telemetry, a GPS sensor missing, neither home nor a stable fix).
 function M.logReason(r)
-  if r.sensorMissing or r.gpsState == "ACQUIRING" or (r.linkUp == false and not r.held) then
+  if r.sensorMissing or (r.gpsState ~= "HOME" and M.fixState(r) ~= "ready") or (r.linkUp == false and not r.held) then
     return -1
   end
   if r.fixLost then return 3 end

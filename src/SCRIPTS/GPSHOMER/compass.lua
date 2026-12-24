@@ -72,34 +72,28 @@ local function drawBand(cx, cy, R, rw, col)
   end
 end
 
--- Lines are 1 px in the Lua API: w (1..3) side by side.
-local function thickLine(x1, y1, x2, y2, col, w)
-  lcd.drawLine(x1, y1, x2, y2, SOLID, col)
-  if (w or 2) >= 2 then lcd.drawLine(x1 + 1, y1, x2 + 1, y2, SOLID, col) end
-  if (w or 2) >= 3 then lcd.drawLine(x1 - 1, y1, x2 - 1, y2, SOLID, col) end
-end
-
 -- Ticks inside the band, turned by rotDeg: from a small gap under the band
 -- inwards, 30 degree ticks longer, the cardinals longest (N in fg, 3 px). The
 -- 10 degree ticks only from FINE_TICKS_R on (closer than about 6 px apart below).
 local FINE_TICKS_R = 40
 local function drawTicks(cx, cy, R, ri, rotDeg, col)
-  local r1 = ri - math.max(1, math.floor(R * 0.05 + 0.5))
-  local fine = R >= FINE_TICKS_R
+  local floor, rad, sin, cos, line = math.floor, math.rad, math.sin, math.cos, lcd.drawLine
+  local r1 = ri - math.max(1, floor(R * 0.05 + 0.5))
+  local long, mid = r1 - floor(R * 0.25 + 0.5), r1 - floor(R * 0.2 + 0.5)
+  local short = R >= FINE_TICKS_R and r1 - math.max(2, floor(R * 0.1 + 0.5))
+  local track, muted = col.track, col.muted
   for i = 0, 35 do
-    local a = i * 10 + rotDeg
-    if i % 9 == 0 then
-      local x1, y1 = pt(cx, cy, r1 - math.floor(R * 0.25 + 0.5), a)
-      local x2, y2 = pt(cx, cy, r1, a)
-      if i == 0 then thickLine(x1, y1, x2, y2, col.fg, 3) else thickLine(x1, y1, x2, y2, col.muted, 2) end
-    elseif i % 3 == 0 then
-      local x1, y1 = pt(cx, cy, r1 - math.floor(R * 0.2 + 0.5), a)
-      local x2, y2 = pt(cx, cy, r1, a)
-      thickLine(x1, y1, x2, y2, col.track, 2)
-    elseif fine then
-      local x1, y1 = pt(cx, cy, r1 - math.max(2, math.floor(R * 0.1 + 0.5)), a)
-      local x2, y2 = pt(cx, cy, r1, a)
-      thickLine(x1, y1, x2, y2, col.track, 1)
+    local r0, c, two = short, track, false
+    if i % 9 == 0 then r0, c, two = long, (i == 0) and col.fg or muted, true
+    elseif i % 3 == 0 then r0, two = mid, true end
+    if r0 then   -- both ends as pt, but the angle worked out once
+      local a = rad(i * 10 + rotDeg)
+      local s, k = sin(a), cos(a)
+      local x1, y1 = floor(cx + r0 * s + 0.5), floor(cy - r0 * k + 0.5)
+      local x2, y2 = floor(cx + r1 * s + 0.5), floor(cy - r1 * k + 0.5)
+      line(x1, y1, x2, y2, SOLID, c)   -- lines are 1 px in the Lua API: up to three side by side
+      if two then line(x1 + 1, y1, x2 + 1, y2, SOLID, c) end
+      if i == 0 then line(x1 - 1, y1, x2 - 1, y2, SOLID, c) end
     end
   end
 end

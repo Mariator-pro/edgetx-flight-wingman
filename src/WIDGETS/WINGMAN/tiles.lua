@@ -23,6 +23,8 @@ return function(K)
   local WARN_COL, CRIT_COL, WARN_RGB, CRIT_RGB, DARK_TEXT = K.WARN_COL, K.CRIT_COL, K.WARN_RGB, K.CRIT_RGB, K.DARK_TEXT
   local BASELINE, CAP_TOP, CAP_H, BAR = K.BASELINE, K.CAP_TOP, K.CAP_H, K.BAR
   local drawPackList, secsLeft = K.drawPackList, K.secsLeft
+  local PIC, drawPackRows, packKey = K.PIC, K.drawPackRows, K.packKey
+  local lcd = lcd   -- switched by follow while a part is kept
   local COLORS   -- theme colours of this frame
 
   -- Design px in the 800 x 480 layout (y in the 418 px body under the header).
@@ -188,13 +190,13 @@ return function(K)
   local function batteryMarks(b) return { { b.warn, WARN_RGB }, { b.crit, CRIT_RGB } } end
 
   -- Home tile: the arrow home relative to the nose; before home a ring, on the
-  -- home point the house, without a course the bearing as text.
+  -- home point the house, without a course the bearing as text. The symbol turns:
+  -- L.homeSym(rel) draws it in every call, the tile around it is a part.
   local function homeTile(L, g, ctx)
-    local sm = ctx.smooth or {}
-    ctx.smooth = sm
+    local sm = ctx.smooth
+    L.homeSym = nil
     local kind, lb = "arrow", { cap = "HOME", text = "--" }
     if compass then
-      sm.rel = compass.smooth(sm.rel, g.rel)
       kind, lb = compass.label({ gpsState = g.gpsState, noHome = g.noHome, atHome = g.atHome,
                                  courseValid = g.courseValid, estimated = g.estimated, rel = sm.rel,
                                  sector = g.sector, bearing = g.bearing },
@@ -219,59 +221,91 @@ return function(K)
         local r = math.floor(size * 0.48)
         local rgb = (level == 2 and { 255, 255, 255 }) or (warn and WARN_RGB) or nil
         local shade = rgb and mixRGB(rgb, level == 2 and CRIT_RGB or COLORS.rgb.box, 0.35) or COLORS.muted
-        compass.arrow(cx, cy, r, sm.rel, col, shade)
+        L.homeSym = function(rel) if rel then compass.arrow(cx, cy, r, rel, col, shade) end end
       elseif kind == "arrow" then   -- no course: sector and bearing
         local f = (textW(lb.text, DBLSIZE) <= size) and DBLSIZE or MIDSIZE
         dtext(cx - math.floor(textW(lb.text, f) / 2), cy - math.floor(fontH(f) / 2), lb.text, col, f)
       elseif compass then
-        local R = math.floor(size * 0.4)
-        compass.ring(cx, cy, R, 0, nil, true, false, { track = col, fg = col, muted = col })
-        if kind == "house" then compass.house(cx, cy, math.floor(R * 0.55), col, level == 2 and CRIT_COL or COLORS.box) end
+        local R, cols, door = math.floor(size * 0.4), { track = col, fg = col, muted = col }, level == 2 and CRIT_COL or COLORS.box
+        L.homeSym = function()
+          compass.ring(cx, cy, R, 0, nil, true, false, cols)
+          if kind == "house" then compass.house(cx, cy, math.floor(R * 0.55), col, door) end
+        end
       end
     end
     return t
   end
 
-  local function flight(ctx, L, z, v)
-    COLORS = K.COLORS
-    local w = ctx.w
-    local c = places(L, z, w.on)
-    local y, h = L.y(T.TOP), L.y(T.FLIGHT_BOTTOM) - L.y(T.TOP)
-    local b, g, l = v.batt, v.gps, v.link
-    if b and c[1] then
-      drawTile(L, c[1][1], y, c[1][2], h, {
-        title = "BATTERY", big = fmt("%d", b.pct), pct = b.pct or 0, level = b.level or 0,
-        marks = batteryMarks(b),
-        sub1 = fmt("%.2f V /cell", b.cell), sub1Col = lineCol(b.vLevel), sub2 = fmtMah(b.left) })
-    elseif v.packSel and c[1] then   -- disarmed again without a pack: the selection as on the preflight page
-      local x, tw, r = c[1][1], c[1][2], L.s(T.RADIUS)
-      band(x, y, tw, h, r, y, y + h, COLORS.box)
-      drawPackList(L, x + L.s(14), tw - 2 * L.s(14), v.packSel, ctx)
-    elseif v.noPack and c[1] then   -- armed without a chosen pack: a warning sign instead of the %
-      drawTile(L, c[1][1], y, c[1][2], h, {
-        title = "NO PACK", level = 1,
-        -- warning sign with "NO BATTERY" / "SELECTED" below it, centred in the room
-        draw = function(cx, cy, size)
-          local f = L.f.stage
-          local tri, gap, lh = math.floor(size * 0.45), L.s(16), fontH(f)
-          local top = cy - math.floor((tri + gap + 2 * lh) / 2)
-          K.drawWarnSign(cx, top, tri, WARN_COL, DARK_TEXT)
-          for i, t in ipairs({ "NO BATTERY", "SELECTED" }) do
-            dtext(cx - math.floor(textW(t, f) / 2), top + tri + gap + (i - 1) * lh, t, WARN_COL, f)
-          end
-        end,
-        sub2 = "No battery warnings" })
-    end
-    if not (v.packSel and c[1]) then ctx.marqueeRow = nil end   -- next selection starts its marquee anew
-    if g and c[2] then drawTile(L, c[2][1], y, c[2][2], h, homeTile(L, g, ctx)) end
-    if l and c[3] then
+  -- Pack selection inside the battery tile, as on the preflight page: tile and rows
+  -- kept, the selected row drawn in every call.
+  local function packTile(L, c, y, h, b)
+    local x, tw = c[1][1], c[1][2]
+    band(x, y, tw, h, L.s(T.RADIUS), y, y + h, COLORS.box)
+    drawPackRows(L, x + L.s(14), tw - 2 * L.s(14), b)
+  end
+  local function packLive(L, c, b, ctx)
+    if b and c[1] then drawPackList(L, c[1][1] + L.s(14), c[1][2] - 2 * L.s(14), b, ctx)
+    else ctx.marqueeRow = nil end   -- next selection starts its marquee anew
+  end
+
+  local FLIGHT = { groups = {
+    { "batt", key = function(_, v) return not v.batt and packKey(v.packSel) end, now = true },
+    { "home", "link" },
+  }, make = {
+    batt = function(ctx, L, v)
+      local c = places(L, ctx.zone, ctx.w.on)
+      local y, h = L.y(T.TOP), L.y(T.FLIGHT_BOTTOM) - L.y(T.TOP)
+      local b = v.batt
+      if not c[1] then return end
+      if b then
+        drawTile(L, c[1][1], y, c[1][2], h, {
+          title = "BATTERY", big = fmt("%d", b.pct), pct = b.pct or 0, level = b.level or 0,
+          marks = batteryMarks(b),
+          sub1 = fmt("%.2f V /cell", b.cell), sub1Col = lineCol(b.vLevel), sub2 = fmtMah(b.left) })
+      elseif v.packSel then   -- disarmed again without a pack
+        packTile(L, c, y, h, v.packSel)
+      elseif v.noPack then   -- armed without a chosen pack: a warning sign instead of the %
+        drawTile(L, c[1][1], y, c[1][2], h, {
+          title = "NO PACK", level = 1,
+          -- warning sign with "NO BATTERY" / "SELECTED" below it, centred in the room
+          draw = function(cx, cy, size)
+            local f = L.f.stage
+            local tri, gap, lh = math.floor(size * 0.45), L.s(16), fontH(f)
+            local top = cy - math.floor((tri + gap + 2 * lh) / 2)
+            K.drawWarnSign(cx, top, tri, WARN_COL, DARK_TEXT)
+            for i, t in ipairs({ "NO BATTERY", "SELECTED" }) do
+              dtext(cx - math.floor(textW(t, f) / 2), top + tri + gap + (i - 1) * lh, t, WARN_COL, f)
+            end
+          end,
+          sub2 = "No battery warnings" })
+      end
+    end,
+    home = function(ctx, L, v)
+      local c = places(L, ctx.zone, ctx.w.on)
+      if v.gps and c[2] then
+        drawTile(L, c[2][1], L.y(T.TOP), c[2][2], L.y(T.FLIGHT_BOTTOM) - L.y(T.TOP), homeTile(L, v.gps, ctx))
+      end
+    end,
+    link = function(ctx, L, v)
+      local c, l = places(L, ctx.zone, ctx.w.on), v.link
+      if not (l and c[3]) then return end
       local unknown = l.sensLimit == 0   -- unknown link mode: no range, a warning as on the other pages
-      drawTile(L, c[3][1], y, c[3][2], h, {
+      drawTile(L, c[3][1], L.y(T.TOP), c[3][2], L.y(T.FLIGHT_BOTTOM) - L.y(T.TOP), {
         title = "RANGELIMIT", big = fmt("%d", l.range), keep = unknown, pct = unknown and 100 or (l.range or 0),
         level = unknown and math.max(1, l.stage or 0) or (l.stage or 0),
         marks = { { not unknown and l.warn, WARN_RGB } }, high = true,
         sub1 = fmt("LQ %d %%", l.lq), sub1Col = lineCol(l.lqStage), sub2 = fmt("%d mW", l.tpwr) .. (l.pwrTag and (" (" .. l.pwrTag .. ")") or "") })
-    end
+    end,
+  } }
+
+  local function flight(ctx, L, z, v)
+    COLORS = K.COLORS
+    local sm = ctx.smooth or {}
+    ctx.smooth = sm
+    if v.gps and compass then sm.rel = compass.smooth(sm.rel, v.gps.rel) end
+    PIC.parts(ctx, FLIGHT, L, v, COLORS, BAR.style)
+    packLive(L, places(L, z, ctx.w.on), not v.batt and v.packSel, ctx)
+    if v.gps and ctx.pics.home and L.homeSym then L.homeSym(sm.rel) end
   end
 
   -- Ready field over the full width: GO / CHECK, the core's line and, while GO
@@ -299,27 +333,26 @@ return function(K)
     if st.line and right > tx then dtext(tx, vy, cutText(st.line, "", right - tx, vf), DARK_TEXT, vf) end
   end
 
-  local function pre(ctx, L, z)
-    COLORS = K.COLORS
-    local w = ctx.w
-    local p, st = w.pre, w.preStatus
-    local c = places(L, z, w.on)
-    local y, h = L.y(T.TOP), L.y(T.PRE_BOTTOM) - L.y(T.TOP)
-    local b, g, l = p.batt, p.gps, p.link
-    if b and b.packs and c[1] then   -- pack selection inside the battery tile
-      local x, tw, r = c[1][1], c[1][2], L.s(T.RADIUS)
-      band(x, y, tw, h, r, y, y + h, COLORS.box)
-      drawPackList(L, x + L.s(14), tw - 2 * L.s(14), b, ctx)
-    else
-      ctx.marqueeRow = nil   -- next selection starts its marquee anew
-      if b and c[1] and st.batt then
+  local PRE = { groups = {
+    { "batt", key = function(_, p) return packKey(p.batt) end, now = true },
+    { "gps", "link", "ready" },
+  }, make = {
+    batt = function(ctx, L, p)
+      local c, b, st = places(L, ctx.zone, ctx.w.on), p.batt, ctx.w.preStatus
+      local y, h = L.y(T.TOP), L.y(T.PRE_BOTTOM) - L.y(T.TOP)
+      if not (b and c[1]) then return end
+      if b.packs then
+        packTile(L, c, y, h, b)
+      elseif st.batt then
         drawTile(L, c[1][1], y, c[1][2], h, {
           title = "BATTERY", big = fmt("%d", b.pct), pct = b.pct or 0, level = st.batt.level,
           marks = batteryMarks(b),
           sub1 = fmt("%.2f V /cell", b.cell), sub1Col = lineCol(b.vLevel), sub2 = st.batt.text, sub2Col = K.levelCol(st.batt.level) })
       end
-    end
-    if g and c[2] and st.gps then
+    end,
+    gps = function(ctx, L, p)
+      local c, g, st = places(L, ctx.zone, ctx.w.on), p.gps, ctx.w.preStatus
+      if not (g and c[2] and st.gps) then return end
       local pct = 100
       if g.state ~= "ready" then
         pct = math.min(1, (g.sats or 0) / math.max(1, g.minSats or 1)) * T.GPS_SATS_SHARE
@@ -328,22 +361,34 @@ return function(K)
       -- a DOP that is not good tints the tile yellow, the DOP / fix line takes the worse level
       local dopStage = g.dop and st.dopStage or 0
       local lineLevel = math.max(dopStage, g.fixLevel or 0)
-      drawTile(L, c[2][1], y, c[2][2], h, {
+      drawTile(L, c[2][1], L.y(T.TOP), c[2][2], L.y(T.PRE_BOTTOM) - L.y(T.TOP), {
         title = "GPS", big = fmt("%d", g.sats), pct = pct, level = math.max(st.gps.level or 0, dopStage > 0 and 1 or 0),
         sub1 = dop .. "  " .. (g.fix or "--"), sub1Col = lineCol(lineLevel),
         sub2 = st.gps.text, sub2Col = K.levelCol(st.gps.level) })
-    end
-    if l and c[3] and st.link then
+    end,
+    link = function(ctx, L, p)
+      local c, l, st = places(L, ctx.zone, ctx.w.on), p.link, ctx.w.preStatus
+      if not (l and c[3] and st.link) then return end
       local level = math.max(st.link.level or 0, st.lqLevel or 0)
-      drawTile(L, c[3][1], y, c[3][2], h, {
+      drawTile(L, c[3][1], L.y(T.TOP), c[3][2], L.y(T.PRE_BOTTOM) - L.y(T.TOP), {
         title = "LINK", big = fmt("%d", l.lq), pct = l.lq or 0, level = level,
         marks = { { l.lqCrit, CRIT_RGB } },
         sub1 = fmt("RSSI %d dBm", l.rssi), sub1Col = lineCol(l.rssiLevel), sub2 = st.link.text, sub2Col = K.levelCol(st.link.level) })
-    end
-    local fs = w.fs
-    local counting = fs and fs.readySince and w.phase == core.PRE
-    drawReady(L, z, st, counting and secsLeft(fs.readySince, core.PRE_HOLD_T), core.PRE_HOLD_T / 1000)
+    end,
+    ready = function(ctx, L)
+      local w = ctx.w
+      local fs = w.fs
+      local counting = fs and fs.readySince and w.phase == core.PRE
+      drawReady(L, ctx.zone, w.preStatus, counting and secsLeft(fs.readySince, core.PRE_HOLD_T), core.PRE_HOLD_T / 1000)
+    end,
+  } }
+
+  local function pre(ctx, L, z)
+    COLORS = K.COLORS
+    local p = ctx.w.pre
+    PIC.parts(ctx, PRE, L, p, COLORS, BAR.style)
+    packLive(L, places(L, z, ctx.w.on), p.batt and p.batt.packs and p.batt, ctx)
   end
 
-  return { flight = flight, pre = pre }
+  return { flight = flight, pre = pre, follow = function(t) lcd = t end }
 end

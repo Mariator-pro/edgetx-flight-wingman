@@ -10,7 +10,7 @@
 local M = {}
 -- Single source of the version; the settings tool reads VERSION and API as
 -- text from the head of this file (keep them near the top).
-M.VERSION = "1.5.2"
+M.VERSION = "1.5.3"
 M.API     = { 1, 3 }
 
 -- Simulator test data for the flight, preflight or search page (/SCRIPTS/WINGMAN/demo.lua).
@@ -24,8 +24,8 @@ local MAX_POPS    = 20    -- CRSF frames drained per tick
 -- at least the second. Always the version of the cores shipped with Wingman.
 M.CORES = {
   lipo = { path = "/SCRIPTS/LIPONY/core.lua",   api = { 1, 3 } },
-  link = { path = "/SCRIPTS/SNTNL/core.lua",    api = { 1, 2 } },
-  gps  = { path = "/SCRIPTS/GPSHOMER/core.lua", api = { 1, 2 } },
+  link = { path = "/SCRIPTS/SNTNL/core.lua",    api = { 1, 3 } },
+  gps  = { path = "/SCRIPTS/GPSHOMER/core.lua", api = { 1, 3 } },
 }
 
 -- Phases (flightPhase): no telemetry / preflight / flight / after unplugging.
@@ -573,8 +573,10 @@ local function updatePhase(w, now, on)
   if w.paused and not w.pauseOver and now * 10 - (w.fs.endedAt or 0) >= ENDED_HOLD_T then
     w.fm.disarmSeen, w.pauseOver = nil, true
   end
-  local armed = up and armedFromFM(w.fm, fm) or false
+  local armed, known = false, false
+  if up then armed, known = armedFromFM(w.fm, fm) end
   if w.paused then
+    if known and not armed then w.fs.armedBeforeLoss = false end   -- seen disarmed: gestures free again without link (sticksFree)
     if armed then w.pauseArmedAt = w.pauseArmedAt or now else w.pauseArmedAt = nil end
     w.armed = false
     if not armed or now - w.pauseArmedAt < SEARCH_ARM_T then return end
@@ -726,13 +728,15 @@ local function readStick(w, now)
   if w.stickSeen then w.stick, w.stickEle = unit(w.ail), unit(w.ele) end
 end
 
--- Gestures only on the ground. Without the link the sticks steer nothing; with a
--- known armed state (a disarmed FM text seen on this link) only while disarmed;
--- without one (no FC or no FM sensor) only with the throttle stick at the bottom.
+-- Gestures only on the ground. Without the link the sticks steer nothing, except on the
+-- search page after an armed loss: perhaps only the telemetry is gone. With a known
+-- armed state (a disarmed FM text seen on this link) only while disarmed. Armed at the
+-- loss, or no known state (no FC or no FM sensor): only with the throttle at the bottom.
 local function sticksFree(w)
   if w.paused and w.pauseArmedAt then return false end   -- armed, not yet confirmed (search)
-  if not w.connected and not (w.paused and w.linkUp) then return true end
-  if w.fm.disarmSeen then return not w.armed end
+  local linked = w.connected or (w.paused and w.linkUp)
+  if not linked and not (w.searching and w.fs.armedBeforeLoss) then return true end
+  if linked and w.fm.disarmSeen then return not w.armed end
   return (w.thr or 0) <= THR_LOW
 end
 
@@ -779,20 +783,20 @@ local function linkView(w, r)
            mode = r.modeName, rssi = r.linkRssi, tpwr = snap.tpwr, range = r.rangePct,
            -- both antennas only from a dual-antenna receiver (2RSS 0: single antenna)
            rss1 = dual and snap.rss1 or nil, rss2 = dual and snap.rss2 or nil, rsnr = snap.rsnr,
-           ant = snap.ant and snap.ant + 1,   -- ANT 0/1 -> antenna 1/2 like rss1/rss2
+           ant = snap.antNum,   -- active antenna, 1/2 like rss1/rss2
            -- "DYN" / "MAX" beside TX POWER, DYN: the range bar's lightened end in %
            pwrTag = r.pwrTag, reserve = r.pwrReservePct,
            warn = w.mods.link.warnPct(r.sensLimit),   -- stage 1 mark on the range bar, nil for an unknown mode
            lqCrit = w.mods.link.PARAMS.RQLY_THRESHOLD }  -- stage 2 mark on the preflight LQ bar
 end
 
--- True when the model has an "SD Logs" special function (EdgeTX type 18).
+-- True when the model has an "SD Logs" special function (EdgeTX type 18) that is not disabled.
 local FUNC_LOGS = 18
 local function hasLogs()
   if not (model and model.getCustomFunction) then return false end
   for i = 0, 63 do
     local ok, cf = pcall(model.getCustomFunction, i)
-    if ok and type(cf) == "table" and cf.func == FUNC_LOGS and (cf.switch or 0) ~= 0 then return true end
+    if ok and type(cf) == "table" and cf.func == FUNC_LOGS and (cf.switch or 0) ~= 0 and cf.active ~= 0 then return true end
   end
   return false
 end
@@ -1596,21 +1600,33 @@ end
 
 -- Writes the config with a raised generation. True on success. io.open "w"
 -- does not truncate on some builds: a shorter text is padded with newlines.
+-- io.write reports a full card by returning nil and an error, then the old
+-- content goes back.
 function M.saveConfig(cfg)
   cfg.schemaVersion = M.CONFIG_SCHEMA_VERSION
   cfg.generation = (cfg.generation or 0) + 1
   local text = "-- Wingman configuration (auto-generated).\nreturn " .. serialize(cfg, "") .. "\n"
+  local old
   local ok, f = pcall(io.open, CONFIG_PATH, "r")
   if ok and f then
-    local rok, old = pcall(io.read, f, 65536)
+    local rok, content = pcall(io.read, f, 65536)
     pcall(io.close, f)
-    if rok and old and #old > #text then text = text .. string.rep("\n", #old - #text) end
+    if rok then old = content end
+    if old and #old > #text then text = text .. string.rep("\n", #old - #text) end
   end
   ok, f = pcall(io.open, CONFIG_PATH, "w")
   if not ok or not f then return false end
-  local wok = pcall(io.write, f, text)
+  local wok, res, err = pcall(io.write, f, text)
   pcall(io.close, f)
-  return wok == true
+  if wok and (res or not err) then return true end
+  if old then
+    ok, f = pcall(io.open, CONFIG_PATH, "w")
+    if ok and f then
+      pcall(io.write, f, old)
+      pcall(io.close, f)
+    end
+  end
+  return false
 end
 
 -- Module switches of a model: { lipo = bool, link = bool, gps = bool }.
@@ -1676,15 +1692,36 @@ function M.factoryReset()
   return M.saveConfig(fresh)
 end
 
+-- Size and time of a file as text, nil when missing or unknown (no fstat).
+local function fileStamp(path)
+  if not fstat then return nil end
+  local ok, st = pcall(fstat, path)
+  local t = ok and type(st) == "table" and st.time
+  if type(t) ~= "table" then return nil end
+  return table.concat({ st.size, t.year, t.mon, t.day, t.hour, t.min, t.sec }, " ")
+end
+
+-- The config as last read (w.cfg). The file is only read when its stamp changed, and once
+-- more on the next check: FAT times have 2 s steps, a second save in the same step looks
+-- the same. Without a stamp or after a failed read it is read on every check.
+local function currentConfig(w)
+  local stamp = fileStamp(CONFIG_PATH)
+  if not (stamp and w.cfgSettled and stamp == w.cfgStamp) then
+    w.cfg = M.loadConfig()
+    w.cfgSettled, w.cfgStamp = w.cfg ~= nil and stamp == w.cfgStamp, stamp
+  end
+  return w.cfg
+end
+
 -- Switches of the active model, the mascot (and the model image's file name), the flight
--- time, page style and bar style (the model's own or the one for all models), re-read every
+-- time, page style and bar style (the model's own or the one for all models), checked every
 -- 5 s (a change in the settings tool or a model switch applies without a reload). A damaged
 -- file: all on, default mascot, flight time, page style and bar style. The stored modes keep
 -- their table while unchanged, so the switch page is not built again on every read.
 local function pollModules(w, now)
   if w.on and w.onAt and now - w.onAt < CONFIG_POLL then return w.on end
   w.onAt = now
-  local cfg, file, img = M.loadConfig(), activeModel()
+  local cfg, file, img = currentConfig(w), activeModel()
   w.on = M.modules(cfg, file)
   w.mascot = cfg and cfg.mascot
   w.modelImage = img

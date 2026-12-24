@@ -258,7 +258,8 @@ end
 function M.buildStep(b, radio)
   if not b.sws then b.sws = M.scan(); return nil end
   if not b.lines then b.lines = M.mixLines(); return nil end
-  local sf, chans = M.functions(), M.channels(b.sws, b.lines)
+  if not b.sf then b.sf = M.functions(); return nil end
+  local sf, chans = b.sf, M.channels(b.sws, b.lines)
   for _, sw in ipairs(b.sws) do
     sw.chan = chans[sw]
     for _, p in ipairs(sw.pos) do

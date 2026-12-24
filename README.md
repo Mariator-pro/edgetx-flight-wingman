@@ -68,12 +68,9 @@ The two fields in the header show the flight controller's state on every page:
 
 ## 📋 Compatibility
 
-> [!CAUTION]
-> **Testing is not finished yet.** The project is in an early stage and has not been through all real-flight tests. Feedback on how the individual functions behave on your setup is very welcome, please [open an issue](../../issues).
-
 | Component | Minimum Version | Tested On | Test Hardware |
 |-----------|-----------------|-----------|---------------|
-| EdgeTX    | v2.11           | v2.12.4   | Radiomaster TX15, Radiomaster TX16S MK3 |
+| EdgeTX    | v2.11           | v2.12.6   | Radiomaster TX15, Radiomaster TX16S MK3 |
 | ExpressLRS| v4.0.0          | v4.1.0    | Radiomaster RP1 V2, RP3 V2, RP4TD |
 
 > Battery, link and GPS work exactly as in the three single projects, so their compatibility notes apply here too: [Lipo Nanny](https://github.com/Mariator-pro/edgetx-lipo-nanny/blob/main/docs/compatibility.md), [Link Sentinel](https://github.com/Mariator-pro/elrs-link-sentinel/blob/main/docs/compatibility.md), [GPS Homer](https://github.com/Mariator-pro/edgetx-gps-homer/blob/main/docs/compatibility.md).
@@ -150,7 +147,7 @@ Open **SYS → Tools → Apps → Flight Bag** and set up battery, link and GPS 
 Touch and keys don't reach a widget in App mode, so Flight Wingman uses the sticks, and only while disarmed. On a model without a flight controller (no flight mode sensor) it cannot tell armed from disarmed, so there the gestures only work with the throttle stick fully down:
 
 - **Pack selection:** elevator moves the cursor (hold it to keep moving), aileron held right for 1 s confirms. Forgot to choose a pack before arming? Disarm, and the flight page shows the selection again.
-- **Close the search page:** aileron held right for 1 s.
+- **Close the search page:** aileron held right for 1 s. If the link was lost while the model was armed, the search page only reacts with the throttle stick fully down (perhaps only the telemetry is gone and you are still flying).
 - **Mute the finder beeps:** on the search page, aileron held left for 1 s (again to unmute); each new search starts with sound.
 - **Waiting page menu:** on the left edge `Packs` (when the model has packs), `Last flight` (while there is one), `Switches` and `Channels`. Elevator picks an entry, aileron held right for 1 s opens it; on the switch and channel page aileron held left for 1 s goes back (`Exit`). On radios with customisable buttons (TX15, TX16S MK3) aileron held right for 1 s on the switch page turns to the button page and back (`Buttons`, `Switches`).
 

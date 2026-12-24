@@ -19,6 +19,7 @@ return function(K)
   local levelCol, smallCol, reserveColor = K.levelCol, K.smallCol, K.reserveColor
   local drawTitle, packTitle, drawStage = K.drawTitle, K.packTitle, K.drawStage
   local modeParts, txLabel, satBarsW, drawSatBars = K.modeParts, K.txLabel, K.satBarsW, K.drawSatBars
+  local PIC, lcd = K.PIC, lcd   -- lcd: switched by follow while a part is kept
   local COLORS, U   -- theme colours and units of this frame
 
   -- ---------------------------------------------------------------------------
@@ -50,28 +51,58 @@ return function(K)
     LABEL_COL = { warn = WARN_COL, crit = CRIT_COL },
   }
 
+  -- Sizes of the middle, worked out once per layout.
+  local GEO
+  local function geo(L)
+    if GEO and GEO.L == L then return GEO end
+    local s, f = L.s, L.f.cap
+    local top = L.y(HZ.TOP)
+    local base = top + s(HZ.BAND_BASE)
+    local G = { L = L, s2 = s(2), s3 = s(3), s4 = s(4), s5 = s(5), s6 = s(6), s8 = s(8), s10 = s(10), s12 = s(12), s14 = s(14),
+                s26 = s(26), capH = fontH(f), lblH = fontH(L.f.label), ppd = HZ.PPD * L.k, ppu = HZ.TAPE_PPU * L.k,
+                bandTextY = base - math.floor(fontH(f) * BASELINE + 0.5), bandTickY = base - s(12),
+                names = {}, tape = {}, ladder = {} }
+    for k = 0, 14, 2 do
+      local n = HZ.NAMES[k * 22.5]
+      G.names[k] = { n, textW(n, f) / 2, math.floor(textW(n, f) / 2) }
+    end
+    for i, d in ipairs({ -20, -10, 10, 20 }) do
+      local n, a = tostring(math.abs(d)), math.abs(d)
+      G.ladder[i] = { d = d, hw = s(a == 10 and 14 or 24), text = n, w = textW(n, L.f.label),
+                      half = math.floor(textW(n, L.f.label) / 2) }
+      G.ladder[i].out = G.ladder[i].hw + s(10)
+    end
+    GEO = G
+    return G
+  end
+
   -- Heading band over x, y, w in white as the pitch ladder, without a line: letters
   -- every 45 deg and ticks between, moving with the course; in the middle the course
   -- in a box, the house at rel (held at the edge beyond SPAN). No course: nothing.
   function HZ.band(L, x, y, w, course, rel)
-    local mid, base, f = x + math.floor(w / 2), y + L.s(HZ.BAND_BASE), L.f.cap
-    local ppd = w / (2 * HZ.SPAN)
     if not course then return end
-    local ht = string.format("%d", math.floor(course + 0.5) % 360)
-    local hw = textW(ht, f)
-    local bw = math.floor(hw / 2) + L.s(6)
-    for k = math.ceil((course - HZ.SPAN) / 22.5), math.floor((course + HZ.SPAN) / 22.5) do
-      local px = mid + math.floor((k * 22.5 - course) * ppd + 0.5)
-      local name = (k % 2 == 0) and HZ.NAMES[(k * 45 / 2) % 360]
-      local tw = name and textW(name, f) or L.s(2)
+    local G = geo(L)
+    local floor, set, text, rect = math.floor, lcd.setColor, lcd.drawText, lcd.drawFilledRectangle
+    local mid, f = x + floor(w / 2), L.f.cap
+    local ty, tickY, tickH, two = G.bandTextY, G.bandTickY, G.s10, G.s2
+    local ppd, x2 = w / (2 * HZ.SPAN), x + w
+    local ht = tostring(floor(course + 0.5) % 360)
+    local hw = floor(textW(ht, f) / 2)
+    local bw = hw + G.s6
+    local clear, flags, names = bw + two, CUSTOM_COLOR + f, G.names
+    set(CUSTOM_COLOR, HZ.WHITE)
+    for k = math.ceil((course - HZ.SPAN) / 22.5), floor((course + HZ.SPAN) / 22.5) do
+      local px = mid + floor((k * 22.5 - course) * ppd + 0.5)
+      local n = names[k % 16]   -- letters on the even marks
+      local half = n and n[2] or two / 2
       -- inside the band and clear of the course box
-      if px - tw / 2 >= x and px + tw / 2 <= x + w and math.abs(px - mid) >= bw + tw / 2 + L.s(2) then
-        if name then btext(px - math.floor(tw / 2), base, name, HZ.WHITE, f)
-        else lcd.drawFilledRectangle(px - 1, base - L.s(12), L.s(2), L.s(10), HZ.WHITE) end
+      if px - half >= x and px + half <= x2 and (px - mid >= clear + half or mid - px >= clear + half) then
+        if n then text(px - n[3], ty, n[1], flags)
+        else rect(px - 1, tickY, two, tickH, HZ.WHITE) end
       end
     end
-    HZ.round(mid - bw, y + L.s(3), 2 * bw, L.s(26), L.s(4), HZ.PILL)
-    btext(mid - math.floor(hw / 2), base, ht, HZ.WHITE, f)
+    HZ.round(mid - bw, y + G.s3, 2 * bw, G.s26, G.s4, HZ.PILL)
+    dtext(mid - hw, ty, ht, HZ.WHITE, f)
     local hx, hy, hs = HZ.housePos(L, x, y, w, course, rel)
     if hx then HZ.house(hx, hy, hs) end
   end
@@ -90,35 +121,33 @@ return function(K)
     compass.house(x, y + math.floor(r * 0.75), r, WARN_COL, HZ.PILL)
   end
 
-  -- Polygon (list of {x, y}) cut to the side where (q - p) . n >= 0. Returns the
-  -- polygon and the cut points (the horizon line's ends inside the box).
-  function HZ.clip(poly, px, py, nx, ny)
-    local out, cut = {}, {}
-    for i = 1, #poly do
-      local a, b = poly[i], poly[i % #poly + 1]
-      local da = (a[1] - px) * nx + (a[2] - py) * ny
-      local db = (b[1] - px) * nx + (b[2] - py) * ny
-      if da >= 0 then out[#out + 1] = a end
-      if (da >= 0) ~= (db >= 0) then
-        local t = da / (da - db)
-        local q = { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t }
-        out[#out + 1], cut[#cut + 1] = q, q
-      end
+  -- Shape of a rounded corner, worked out once per radius: columns of the same inset as one.
+  local runs = {}   -- by radius: { first full column, { { column, width, inset } } }
+  local function runsOf(r)
+    local t, full = {}, r
+    for i = r - 1, 0, -1 do
+      local d = r - i - 0.5   -- distance at the column's middle: covers lcd.drawFilledCircle's edge pixels
+      local inset = math.floor(r - math.sqrt(r * r - d * d))
+      if inset == 0 and full == i + 1 then full = i
+      elseif #t > 0 and t[#t][3] == inset then t[#t][1], t[#t][2] = i, t[#t][2] + 1
+      else t[#t + 1] = { i, 1, inset } end
     end
-    return out, cut
+    runs[r] = { full, t }
+    return runs[r]
   end
 
   -- Rounded rectangle that may be translucent (op): no part is drawn twice, so the
   -- corners are not darker than the middle. Corners as the horizon box (radius r);
   -- side "left" or "right" rounds only that side.
   function HZ.round(x, y, w, h, r, col, op, side)
-    local rl, rr = (side ~= "right") and r or 0, (side ~= "left") and r or 0
-    lcd.drawFilledRectangle(x + rl, y, w - rl - rr, h, col, op)
-    for i = 0, r - 1 do
-      local d = r - i - 0.5   -- distance at the column's middle: covers lcd.drawFilledCircle's edge pixels
-      local inset = math.floor(r - math.sqrt(r * r - d * d))
-      if rl > 0 then lcd.drawFilledRectangle(x + i, y + inset, 1, h - 2 * inset, col, op) end
-      if rr > 0 then lcd.drawFilledRectangle(x + w - 1 - i, y + inset, 1, h - 2 * inset, col, op) end
+    local e = runs[r] or runsOf(r)
+    local full, rect = e[1], lcd.drawFilledRectangle
+    local fl, fr = (side ~= "right") and full or 0, (side ~= "left") and full or 0
+    rect(x + fl, y, w - fl - fr, h, col, op)
+    for _, c in ipairs(e[2]) do
+      local i, cw, inset = c[1], c[2], c[3]
+      if fl > 0 then rect(x + i, y + inset, cw, h - 2 * inset, col, op) end
+      if fr > 0 then rect(x + w - i - cw, y + inset, cw, h - 2 * inset, col, op) end
     end
   end
 
@@ -141,68 +170,93 @@ return function(K)
   -- fixed aircraft symbol, roll left of it and pitch below (the last values: how
   -- fresh depends on the telemetry ratio).
   function HZ.attitude(L, x, y, w, h, g, clear)
-    local cx, cy = x + math.floor(w / 2), y + math.floor(h / 2)
-    local roll, pitch, rr = g.roll, g.pitch, L.s(4)   -- corner radius as the bars
-    local a, ppd = math.rad(roll), HZ.PPD * L.k
+    local G, floor, line, rect, circ = geo(L), math.floor, lcd.drawLine, lcd.drawFilledRectangle, lcd.drawFilledCircle
+    local cx, cy = x + floor(w / 2), y + floor(h / 2)
+    local roll, pitch, rr = g.roll, g.pitch, G.s4   -- corner radius as the bars
+    local a, ppd = math.rad(roll), G.ppd
     local dx, dy = math.cos(a), -math.sin(a)   -- along the horizon (right side up in a right bank)
     local nx, ny = -dy, dx                      -- towards the ground
-    local function r(v) return math.floor(v + 0.5) end
     fillRounded(x, y, w, h, rr, HZ.SKY)
     -- Ground cut to the box with chamfered corners (within a px of the rounding), down to
     -- the last row and column (no sky line under it).
     local x2, y2 = x + w - 1, y + h - 1
-    local ground, cut = HZ.clip({ { x + rr, y }, { x2 - rr, y }, { x2, y + rr }, { x2, y2 - rr },
-                                  { x2 - rr, y2 }, { x + rr, y2 }, { x, y2 - rr }, { x, y + rr } },
-                                cx + nx * pitch * ppd, cy + ny * pitch * ppd, nx, ny)
-    for i = 2, #ground - 1 do
-      fillTri(r(ground[1][1]), r(ground[1][2]), r(ground[i][1]), r(ground[i][2]), r(ground[i + 1][1]), r(ground[i + 1][2]), HZ.GROUND)
+    local P = G.poly
+    if not P then
+      P = { { x + rr, x2 - rr, x2, x2, x2 - rr, x + rr, x, x }, { y, y, y + rr, y2 - rr, y2, y2, y2 - rr, y + rr } }
+      G.poly = P
+      G.corners = { { x + rr, y + rr }, { x + w - rr - 1, y + rr }, { x + rr, y + h - rr - 1 }, { x + w - rr - 1, y + h - rr - 1 } }
+    end
+    local PX, PY = P[1], P[2]
+    local hx, hy = cx + nx * pitch * ppd, cy + ny * pitch * ppd
+    local tri = lcd.drawFilledTriangle or lcd.drawTriangle
+    local n, fx, fy, lx, ly = 0, nil, nil, nil, nil   -- points so far, first and last one
+    local cut, c1x, c1y, c2x, c2y = 0, nil, nil, nil, nil
+    local function add(qx, qy)
+      qx, qy = floor(qx + 0.5), floor(qy + 0.5)
+      n = n + 1
+      if n == 1 then fx, fy = qx, qy elseif n > 2 and tri then tri(fx, fy, lx, ly, qx, qy, HZ.GROUND) end
+      lx, ly = qx, qy
+    end
+    local ax, ay = PX[1], PY[1]
+    local da = (ax - hx) * nx + (ay - hy) * ny
+    for i = 2, 9 do
+      local bx, by = PX[i] or PX[1], PY[i] or PY[1]
+      local db = (bx - hx) * nx + (by - hy) * ny
+      if da >= 0 then add(ax, ay) end
+      if (da >= 0) ~= (db >= 0) then
+        local t = da / (da - db)
+        local qx, qy = ax + (bx - ax) * t, ay + (by - ay) * t
+        add(qx, qy)
+        cut = cut + 1
+        if cut == 1 then c1x, c1y = lx, ly else c2x, c2y = lx, ly end
+      end
+      ax, ay, da = bx, by, db
     end
     -- corners wholly on the ground side with the same circles as the sky's rounding, so
     -- no sky pixel stays between the chamfer and the arc
-    local hx, hy = cx + nx * pitch * ppd, cy + ny * pitch * ppd
-    for _, c in ipairs({ { x + rr, y + rr }, { x + w - rr - 1, y + rr }, { x + rr, y + h - rr - 1 }, { x + w - rr - 1, y + h - rr - 1 } }) do
-      if (c[1] - hx) * nx + (c[2] - hy) * ny >= rr then lcd.drawFilledCircle(c[1], c[2], rr, HZ.GROUND) end
+    for _, c in ipairs(G.corners) do
+      if (c[1] - hx) * nx + (c[2] - hy) * ny >= rr then circ(c[1], c[2], rr, HZ.GROUND) end
     end
-    if #cut == 2 then   -- two px wide; the second px stays inside the box
-      local ax, ay, bx, by = r(cut[1][1]), r(cut[1][2]), r(cut[2][1]), r(cut[2][2])
-      lcd.drawLine(ax, ay, bx, by, SOLID, HZ.WHITE)
-      lcd.drawLine(math.min(ax + 1, x2), ay, math.min(bx + 1, x2), by, SOLID, HZ.WHITE)
+    if cut == 2 then   -- two px wide; the second px stays inside the box
+      line(c1x, c1y, c2x, c2y, SOLID, HZ.WHITE)
+      line(math.min(c1x + 1, x2), c1y, math.min(c2x + 1, x2), c2y, SOLID, HZ.WHITE)
     end
     -- roll left of the aircraft symbol, pitch below it; ladder numbers keep clear of
     -- both, of the band and status above clear and of the home line at the bottom
-    local t, wing, gap = L.s(3), L.s(34), L.s(12)
-    local cf, ch, pad = L.f.cap, fontH(L.f.cap), L.s(5)
-    local rt, pt = string.format("%d\194\176", r(roll)), string.format("%+d\194\176", r(pitch))
-    local rcx = cx - wing - L.s(14) - math.floor(textW(rt, cf) / 2)
-    local pills = { { rcx, cy - math.floor(ch / 2), rt }, { cx, cy + L.s(14), pt } }
-    local function free(x0, y0, x1, y1)
-      if y0 < clear or y1 > y + h - ch - L.s(10) then return false end
-      for _, p in ipairs(pills) do
-        local hw = math.floor(textW(p[3], cf) / 2) + pad
-        if x0 < p[1] + hw and x1 > p[1] - hw and y0 < p[2] + ch and y1 > p[2] then return false end
+    local t, wing, gap = G.s3, L.s(34), G.s12
+    local cf, ch, pad = L.f.cap, G.capH, G.s5
+    local rt, pt = string.format("%d\194\176", floor(roll + 0.5)), string.format("%+d\194\176", floor(pitch + 0.5))
+    local rw, pw = floor(textW(rt, cf) / 2), floor(textW(pt, cf) / 2) + pad
+    local rcx, ry, py = cx - wing - G.s14 - rw, cy - floor(ch / 2), cy + G.s14
+    rw = rw + pad
+    local fh, lowest = G.lblH, y + h - ch - G.s10
+    local lflags, xr, yb = CUSTOM_COLOR + L.f.label, x + w, y + h
+    for _, m in ipairs(G.ladder) do
+      local off = (pitch - m.d) * ppd
+      local qx, qy, hw, out = cx + nx * off, cy + ny * off, m.hw, m.out
+      local lx1, lx2, tx = floor(qx - dx * hw + 0.5), floor(qx + dx * hw + 0.5), floor(qx + dx * out + 0.5)
+      if lx1 > x and lx2 > x and tx - G.s10 > x and lx1 < xr and lx2 < xr and tx + G.s10 < xr then
+        local ly1, ly2, ty = floor(qy - dy * hw + 0.5), floor(qy + dy * hw + 0.5), floor(qy + dy * out + 0.5)
+        if ly1 > y and ly2 > y and ty - fh > y and ly1 < yb and ly2 < yb and ty + fh < yb then
+          line(lx1, ly1, lx2, ly2, SOLID, HZ.WHITE)
+          local x0, y0 = tx - m.half, ty - floor(fh / 2)
+          local x1, y1 = x0 + m.w, y0 + fh
+          if y0 >= clear and y1 <= lowest
+             and not (x0 < rcx + rw and x1 > rcx - rw and y0 < ry + ch and y1 > ry)
+             and not (x0 < cx + pw and x1 > cx - pw and y0 < py + ch and y1 > py) then
+            lcd.setColor(CUSTOM_COLOR, HZ.WHITE)
+            lcd.drawText(x0, y0, m.text, lflags)
+          end
+        end
       end
-      return true
     end
-    local f, fh = L.f.label, fontH(L.f.label)
-    for _, d in ipairs({ -20, -10, 10, 20 }) do
-      local qx, qy = cx + nx * (pitch - d) * ppd, cy + ny * (pitch - d) * ppd
-      local hw = L.s(math.abs(d) == 10 and 14 or 24)
-      local x1, y1, x2, y2 = r(qx - dx * hw), r(qy - dy * hw), r(qx + dx * hw), r(qy + dy * hw)
-      local tx, ty = r(qx + dx * (hw + L.s(10))), r(qy + dy * (hw + L.s(10)))
-      if math.min(x1, x2, tx - L.s(10)) > x and math.max(x1, x2, tx + L.s(10)) < x + w
-         and math.min(y1, y2, ty - fh) > y and math.max(y1, y2, ty + fh) < y + h then
-        lcd.drawLine(x1, y1, x2, y2, SOLID, HZ.WHITE)
-        local n = tostring(math.abs(d))
-        local nx0, ny0 = tx - math.floor(textW(n, f) / 2), ty - math.floor(fh / 2)
-        if free(nx0, ny0, nx0 + textW(n, f), ny0 + fh) then dtext(nx0, ny0, n, HZ.WHITE, f) end
-      end
-    end
-    lcd.drawFilledRectangle(cx - wing, cy - 1, wing - gap, t, WARN_COL)
-    lcd.drawFilledRectangle(cx + gap, cy - 1, wing - gap, t, WARN_COL)
-    lcd.drawFilledRectangle(cx - gap - 1, cy - 1, t, L.s(8), WARN_COL)
-    lcd.drawFilledRectangle(cx + gap - t + 1, cy - 1, t, L.s(8), WARN_COL)
-    lcd.drawFilledCircle(cx, cy, L.s(3), WARN_COL)
-    for _, p in ipairs(pills) do HZ.pill(L, p[1], p[2], p[3], WARN_COL) end
+    rect(cx - wing, cy - 1, wing - gap, t, WARN_COL)
+    rect(cx + gap, cy - 1, wing - gap, t, WARN_COL)
+    rect(cx - gap - 1, cy - 1, t, G.s8, WARN_COL)
+    rect(cx + gap - t + 1, cy - 1, t, G.s8, WARN_COL)
+    circ(cx, cy, t, WARN_COL)
+    HZ.pill(L, rcx, ry, rt, WARN_COL)
+    HZ.pill(L, cx, py, pt, WARN_COL)
     return true
   end
 
@@ -213,32 +267,49 @@ return function(K)
   -- inside them, v in a box across the tape at the middle (in vcol, default white).
   -- lo: no scale below it (speed). No v: "--".
   function HZ.tape(L, x, y, w, h, v, right, name, lo, vcol, top0, hide, below)
-    local f, sf, rr = L.f.cap, L.f.cap, L.s(4)
-    local fh, sh, cy, ppu = fontH(f), fontH(sf), y + math.floor(h / 2), HZ.TAPE_PPU * L.k
+    local G, floor, f = geo(L), math.floor, L.f.cap
+    local fh, cy, ppu, rr = G.capH, y + floor(h / 2), G.ppu, G.s4
+    local T = G.tape[name]
+    if not T then
+      T = { nx = x + floor((w - textW(name, f)) / 2), ny = y + h - fh - G.s8, nums = {} }
+      T.bottom = T.ny - G.s2 - math.ceil(fh / 2)
+      G.tape[name] = T
+    end
     HZ.round(x, y, w, h, rr, HZ.PILL, HZ.PILL_OPACITY, right and "right" or "left")   -- outer corners as the box
-    local ny = y + h - fh - L.s(8)
-    dtext(x + math.floor((w - textW(name, f)) / 2), ny, name, HZ.WHITE, f)
+    dtext(T.nx, T.ny, name, HZ.WHITE, f)
     if v then
-      local top, bottom = top0 + math.floor(sh / 2), ny - L.s(2) - math.ceil(sh / 2)
-      for k = math.ceil((v - h / ppu / 2) / 5), math.floor((v + h / ppu / 2) / 5) do
-        local py = cy - math.floor((k * 5 - v) * ppu + 0.5)
-        local hidden = hide and hide[1] < x + w and hide[3] > x and py + sh / 2 > hide[2] and py - sh / 2 < hide[4]
-        local clear = py < cy - fh or py > cy + fh + (below or 0)   -- clear of the value box
-        if py >= top and py <= bottom and (not lo or k * 5 >= lo) and clear and not hidden then
-          local len = L.s(k % 2 == 0 and 8 or 4)
-          lcd.drawFilledRectangle(right and x + w - len or x, py, len, L.s(2), HZ.GREY)
+      local half, two, rect, text, nums = floor(fh / 2), G.s2, lcd.drawFilledRectangle, lcd.drawText, T.nums
+      -- k from the first mark inside top0..bottom, not only inside the box
+      local top, bottom, flags = top0 + half, T.bottom, CUSTOM_COLOR + f
+      local k0, k1 = math.ceil((v - (bottom - cy + 1) / ppu) / 5), floor((v + (cy - top + 1) / ppu) / 5)
+      if lo and k0 * 5 < lo then k0 = math.ceil(lo / 5) end
+      local hy0, hy1
+      if hide and hide[1] < x + w and hide[3] > x then hy0, hy1 = hide[2] - fh / 2, hide[4] + fh / 2 end
+      local over, under, xr = cy - fh, cy + fh + (below or 0), x + w
+      lcd.setColor(CUSTOM_COLOR, HZ.GREY)
+      for k = k0, k1 do
+        local py = cy - floor((k * 5 - v) * ppu + 0.5)
+        if py >= top and py <= bottom and (py < over or py > under) and not (hy0 and py > hy0 and py < hy1) then
           if k % 2 == 0 then
-            local t = tostring(k * 5)
-            local tx = right and x + w - len - L.s(3) - textW(t, sf) or x + len + L.s(3)
-            dtext(tx, py - math.floor(sh / 2), t, HZ.GREY, sf)
+            local n = nums[k]
+            if not n then
+              if (T.count or 0) > 60 then nums, T.count = {}, 0; T.nums = nums end
+              local t = tostring(k * 5)
+              n = { t, right and xr - G.s8 - G.s3 - textW(t, f) or x + G.s8 + G.s3 }
+              nums[k], T.count = n, (T.count or 0) + 1
+            end
+            rect(right and xr - G.s8 or x, py, G.s8, two, HZ.GREY)
+            text(n[2], py - half, n[1], flags)
+          else
+            rect(right and xr - rr or x, py, rr, two, HZ.GREY)
           end
         end
       end
     end
-    local bh = fh + L.s(6)
-    HZ.round(x, cy - math.floor(bh / 2), w, bh, rr, HZ.PILL)
-    local t = v and tostring(math.floor(v + 0.5)) or "--"
-    dtext(x + math.floor((w - textW(t, f)) / 2), cy - math.floor(fh / 2), t, v and vcol or HZ.WHITE, f)
+    local bh = fh + G.s6
+    HZ.round(x, cy - floor(bh / 2), w, bh, rr, HZ.PILL)
+    local t = v and tostring(floor(v + 0.5)) or "--"
+    dtext(x + floor((w - textW(t, f)) / 2), cy - floor(fh / 2), t, v and vcol or HZ.WHITE, f)
   end
 
   -- Vertical speed at the altitude tape x, y, w, h: a bar on its horizon side from the
@@ -350,7 +421,7 @@ return function(K)
 
   -- Link: range bar on the right edge filling upwards (lightened end with dynamic
   -- power below the maximum), the stage as a field below the mode.
-  function HZ.link(L, z, l, linkUp)
+  function HZ.link(L, z, l)
     local right, bw, r = z.w - L.x(18), L.s(HZ.BAR_W), L.s(6)
     local x, top, bottom = right - bw, L.y(HZ.BAR_TOP), L.y(HZ.BAR_BOTTOM)
     local col = STAGE_COL[l.stage] or COLORS.ok
@@ -358,7 +429,6 @@ return function(K)
     local s, title = L.s(11), l.modLine or "--"
     local tx = right - 2 * HEARTBEAT_R - L.s(10) - textW(title, L.f.title) - s - L.s(8)
     drawTitle(L, tx, title)
-    if linkUp then drawHeartbeat(right - HEARTBEAT_R, L.y(21) + math.floor(s / 2)) end
     local unknown = l.sensLimit == 0
     local h = bottom - top
     local pct = unknown and 100 or math.max(0, math.min(100, l.range or 0))
@@ -452,6 +522,28 @@ return function(K)
     HZ.house(px + hs, py + math.floor((fh - 1.8 * hs) / 2), hs)
   end
 
+  -- The parts that change only with the core's tick.
+  HZ.parts = { groups = { { "batt", "sats" }, { "link" } }, make = {
+    batt = function(ctx, L, v)
+      local w, z = ctx.w, ctx.zone
+      if (w.on or {}).lipo == false then return end
+      if v.batt then
+        if w.flightTime == "timeleft" then
+          HZ.battery(L, z, v.batt, "TIME LEFT", v.batt.timeLeft)
+        else
+          HZ.battery(L, z, v.batt, "TIMER", w.timerS and fmtTimer(w.timerS), smallCol(w.timerLevel))
+        end
+      elseif v.noPack then
+        local x = L.x(18)
+        K.drawNoPack(L, x, L.x(HZ.X0) - L.x(26) - x)
+      end
+    end,
+    sats = function(_, L, v) HZ.sats(L, v.gps) end,
+    link = function(ctx, L, v)
+      if v.link and (ctx.w.on or {}).link ~= false then HZ.link(L, ctx.zone, v.link) end
+    end,
+  } }
+
   function HZ.page(ctx, L, z, v)
     -- The widget draws its own page: without GPS, and while the pack selection
     -- is open (too narrow here, the compass page gives it the full column).
@@ -459,22 +551,13 @@ return function(K)
     COLORS, U = K.COLORS, K.U
     L.hero = L.f.hero   -- big values as on the compass page
     local w = ctx.w
-    local on = w.on or {}
-    if v.batt and on.lipo ~= false then
-      if w.flightTime == "timeleft" then
-        HZ.battery(L, z, v.batt, "TIME LEFT", v.batt.timeLeft)
-      else
-        HZ.battery(L, z, v.batt, "TIMER", w.timerS and fmtTimer(w.timerS), smallCol(w.timerLevel))
-      end
-    elseif v.noPack and on.lipo ~= false then
-      local x = L.x(18)
-      K.drawNoPack(L, x, L.x(HZ.X0) - L.x(26) - x)
-    end
+    PIC.parts(ctx, HZ.parts, L, v, COLORS, BAR.style)
     ctx.marqueeRow = nil   -- next selection starts its marquee anew
-    HZ.sats(L, v.gps)
     HZ.middle(L, v.gps, ctx)
-    if v.link and on.link ~= false then HZ.link(L, z, v.link, w.linkUp) end
+    if v.link and (w.on or {}).link ~= false and w.linkUp then
+      drawHeartbeat(ctx.zone.w - L.x(18) - HEARTBEAT_R, L.y(21) + math.floor(L.s(11) / 2))
+    end
   end
 
-  return { flight = HZ.page }
+  return { flight = HZ.page, follow = function(t) lcd = t end }
 end

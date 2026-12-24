@@ -115,8 +115,8 @@ One block per project with its thresholds.
 | Row | Notes |
 |---|---|
 | **Minimum satellites** | How many satellites a valid GPS fix needs. **4-20** (default 6). With fewer there is no "Ready to fly", and arming sets no home. Higher gives a more accurate home but takes a little longer to reach. |
-| **Max altitude** | `Off` (default) or **10-500** in steps of 10, in the unit of your altitude sensor. Above this height over home the radio says "Maximum altitude" once, and again only after the model has dropped 10 below the limit. With the default ELRS telemetry ratio the altitude arrives only every few seconds, so the warning can come a little late. While above, ALT on the widget turns red. |
-| **Max distance** | `Off` (default) or **100-5000** in steps of 100, in m or ft (the radio's units). Farther than this from home the radio says "Maximum distance" once, and again only after the model has come 100 closer. While farther, DIST on the widget turns red. |
+| **Max altitude** | `Off` (default) or **10-500** in steps of 10, in the unit of your altitude sensor. Above this height over home the radio says "Maximum altitude" once, and again only after the model has dropped more than 5 below the limit. With the default ELRS telemetry ratio the altitude arrives only every few seconds, so the warning can come a little late. While above, ALT on the widget turns red. |
+| **Max distance** | `Off` (default) or **100-5000** in steps of 100, in m or ft (the radio's units). Farther than this from home the radio says "Maximum distance" once, and again only after the model has come more than 50 closer than the limit. While farther, DIST on the widget turns red. |
 
 **Lipo Nanny**
 
@@ -221,7 +221,7 @@ A read-only table, one row per pack, that the widget fills in as you fly:
 | **Cycles** | The same cycle count as on the Packs page. |
 | **Life mAh** | Total consumed mAh over the pack's whole life. |
 | **Vmin** | The lowest cell voltage ever seen under load, `-` if never flown. |
-| **Last used** | Date of the most recent flight (`YYYY-MM-DD`), or `-`. |
+| **Last used** | Date of the most recent flight that counted as a cycle (`YYYY-MM-DD`), or `-`. |
 
 **Clear statistics** in the Lipo Nanny popup clears them (together with the cycle counts).
 
