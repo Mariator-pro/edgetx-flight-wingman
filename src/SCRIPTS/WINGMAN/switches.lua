@@ -105,6 +105,10 @@ end
 -- to the switch value (-100/0/100), through an input with a single line too.
 local function plainNumber(v) return type(v) == "number" and v > -1024 and v < 1024 end
 
+-- Output limit or subtrim taken from a source such as a GVar (EdgeTX 3.0 and
+-- newer): model.getOutput gives 2048 and up, numbers only reach +/-1500.
+local function fromSource(v) return type(v) == "number" and (v >= 2048 or v <= -2048) end
+
 -- Mix lines of all channels, read once: { [ch] = { { mix, input, inputs } } }
 -- with the first line of the input a mix takes and that input's line count.
 function M.mixLines()
@@ -130,8 +134,8 @@ end
 
 -- Channel use of a switch: { ch = 1.., simple = { w1, o1, w2, o2 } or nil, out =
 -- the channel's output stage, name = mix line name } from the line hit that
--- takes it on channel ch (0..) with the lines t. An output curve makes the
--- channel custom.
+-- takes it on channel ch (0..) with the lines t. An output curve, or a limit or
+-- subtrim from a source, makes the channel custom.
 local function chanInfo(sw, ch, hit, t)
   local l, inp = hit.mix, hit.input
   local c = { ch = ch + 1, name = (l.name ~= "") and l.name or nil }
@@ -141,7 +145,7 @@ local function chanInfo(sw, ch, hit, t)
       and plainNumber(inp.weight) and plainNumber(inp.offset)
   end
   local o = simple and model.getOutput and model.getOutput(ch)
-  if o and o.curve then simple = false end
+  if o and (o.curve or fromSource(o.min) or fromSource(o.max) or fromSource(o.offset)) then simple = false end
   if simple then
     c.simple = { l.weight, l.offset, inp and l.source ~= sw.id and inp.weight or 100,
                  inp and l.source ~= sw.id and inp.offset or 0 }

@@ -62,19 +62,6 @@ return function(K)
     return (level == 2 and CRIT_RGB) or (level == 1 and WARN_RGB) or COLORS.rgb.ok
   end
 
-  -- Threshold zone a value lies in: the mark's { r, g, b }, nil outside. Low marks
-  -- (battery, LQ): below the mark, the lowest one wins; high (range): from the mark up.
-  local function zoneRGB(marks, high, pct)
-    local z, zp
-    for _, m in ipairs(marks) do
-      local p = m[1]
-      if p and ((high and pct >= p) or (not high and pct < p)) and (not zp or (high and p > zp) or (not high and p < zp)) then
-        z, zp = m[2], p
-      end
-    end
-    return z
-  end
-
   -- Fill of a tile up to pct in the bar style; marks { pct, rgb }.
   local function drawFill(L, x, y, w, h, r, pct, rgb, marks, high)
     local box = COLORS.rgb.box
@@ -89,7 +76,7 @@ return function(K)
         local by = y + h - inset - math.floor((i + 1) * bh + i * gap + 0.5)
         local col = lit
         if mid > pct then
-          local z = zoneRGB(marks, high, mid)
+          local z = BAR.zoneOf(marks, high, mid)
           col = z and mixRGB(box, z, T.SEG_ZONE) or off
         end
         lcd.drawFilledRectangle(x + inset, by, w - 2 * inset, math.max(1, math.floor(bh + 0.5)), col)
@@ -110,11 +97,7 @@ return function(K)
       local function zy(p) return math.max(sy, math.min(sy + sh, y + h - math.floor(h * p / 100 + 0.5))) end
       for _, m in ipairs(marks) do
         if m[1] then
-          local lo, hi = high and m[1] or 0, high and 100 or m[1]
-          for _, o in ipairs(marks) do
-            if o[1] and not high and o[1] < m[1] and o[1] > lo then lo = o[1] end
-            if o[1] and high and o[1] > m[1] and o[1] < hi then hi = o[1] end
-          end
+          local lo, hi = BAR.zoneSpan(marks, high, m[1])
           local y0, y1 = zy(hi), zy(lo)
           if y1 > y0 then lcd.drawFilledRectangle(sx, y0, sw, y1 - y0, lcd.RGB(m[2][1], m[2][2], m[2][3])) end
         end

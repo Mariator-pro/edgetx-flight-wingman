@@ -106,6 +106,11 @@ SCRIPTS/
 WIDGETS/
 └── WINGMAN/
     ├── main.lua            ← widget
+    ├── mascot.lua          ← mascots Quad and Scout
+    ├── intro.lua           ← start animation with the mascot Quad
+    ├── switches.lua        ← switch and button page
+    ├── channels.lua        ← channel page
+    ├── packs.lua           ← pack page
     ├── horizon.lua         ← flight page for page style "Horizon"
     └── tiles.lua           ← pages for page style "Tiles"
 SOUNDS/

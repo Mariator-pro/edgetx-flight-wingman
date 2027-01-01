@@ -22,11 +22,31 @@ do
     if real[n] then recorder[n] = function(...) ops[#ops + 1] = { real[n], ... } end end
   end
 
-  -- Page files keep their own local lcd: PIC.follow (set with the file) switches it too.
+  -- Page files keep their own local lcd: the follow of every loaded one switches it too.
+  local files = {}   -- by name: what the file gave, false when missing or failing
   local function use(t)
     lcd = t
-    if PIC.follow then PIC.follow(t) end
+    for _, f in pairs(files) do
+      if f and f.follow then f.follow(t) end
+    end
   end
+
+  -- Files beside this one (/WIDGETS/WINGMAN/<name>.lua), loaded when first asked for
+  -- and kept until dropped. Each returns function(K), K = PIC.kit: the helpers and
+  -- constants it draws with (COLORS and U set per refresh), and from it a table with
+  -- its pages and follow. nil when the file is missing or fails.
+  PIC.kit = {}
+  function PIC.open(name)
+    if files[name] == nil then
+      local chunk = loadScript("/WIDGETS/WINGMAN/" .. name .. ".lua")
+      local ok, make = pcall(chunk)
+      local pages
+      if ok and type(make) == "function" then ok, pages = pcall(make, PIC.kit) end
+      files[name] = ok and type(pages) == "table" and pages or false
+    end
+    return files[name] or nil
+  end
+  function PIC.drop(name) files[name] = nil end
 
   -- Start of every refresh: a call EdgeTX broke off may have left the recorder on.
   function PIC.reset() if lcd ~= real then use(real) end end
@@ -413,26 +433,63 @@ local function fillBar(x, y, w, h, r, color)
   return false
 end
 
+local flightLayout
+do
+  local BODY_H = 418   -- design height of the body under the header
+  local FONTS_LRG = { hero = DBLSIZE, unit = MIDSIZE, cap = SMLSIZE, label = TINSIZE or SMLSIZE,
+                      value = 0, side = MIDSIZE, title = SMLSIZE, stage = BOLD, ready = DBLSIZE }
+  local FONTS_STD = { hero = DBLSIZE, unit = 0, cap = SMLSIZE, label = TINSIZE or SMLSIZE,
+                      value = SMLSIZE, side = 0, title = SMLSIZE, stage = SMLSIZE, ready = MIDSIZE }
+
+  -- Layout context: x from the 800 px design, y from the 418 px body, sizes by the smaller factor.
+  local LAY   -- kept while the zone stays the same
+  function flightLayout(z)
+    if LAY and LAY.w == z.w and LAY.h == z.h then return LAY.L end
+    local kx, ky = z.w / 800, (z.h - HDR_H) / BODY_H
+    local L = { kx = kx, ky = ky, k = math.min(kx, ky), top = HDR_H,
+                f = (z.w >= 700) and FONTS_LRG or FONTS_STD }
+    local X, Y, S, k = {}, {}, {}, L.k   -- design sizes met so far
+    function L.x(v) local r = X[v]; if not r then r = math.floor(v * kx + 0.5); X[v] = r end return r end
+    function L.y(v) local r = Y[v]; if not r then r = HDR_H + math.floor(v * ky + 0.5); Y[v] = r end return r end
+    function L.s(v) local r = S[v]; if not r then r = math.max(1, math.floor(v * k + 0.5)); S[v] = r end return r end
+    LAY = { L = L, w = z.w, h = z.h }
+    return L
+  end
+end
+
 -- Bottom right of the page (countdowns, stick holds): a bar filled to frac
 -- (0..1, negative: -1..0 filled from the right) in color, txt left of it; laid
 -- out for 800 x 480 like the flight page.
 local CD_BAR_W = 120   -- design px
 local function drawCornerBar(z, txt, frac, color)
-  local kx = z.w / 800
-  local k = math.min(kx, (z.h - HDR_H) / 418)
-  local function sc(v) return math.max(1, math.floor(v * k + 0.5)) end
-  local barW, barH = math.floor(CD_BAR_W * kx + 0.5), math.max(3, sc(6))
-  local bx, by = z.w - math.floor(18 * kx + 0.5) - barW, z.h - sc(14) - barH
+  local L = flightLayout(z)
+  local barW, barH = L.x(CD_BAR_W), math.max(3, L.s(6))
+  local bx, by = z.w - L.x(18) - barW, z.h - L.s(14) - barH
   fillRounded(bx, by, barW, barH, math.floor(barH / 2), COLORS.track)
   local fw = math.floor(barW * math.min(1, math.abs(frac)))
   if fw >= barH then fillRounded(frac < 0 and bx + barW - fw or bx, by, fw, barH, math.floor(barH / 2), color) end
-  dtext(bx - sc(12) - textW(txt, SMLSIZE), by + math.floor((barH - fontH(SMLSIZE)) / 2), txt, COLORS.muted, SMLSIZE)
+  dtext(bx - L.s(12) - textW(txt, SMLSIZE), by + math.floor((barH - fontH(SMLSIZE)) / 2), txt, COLORS.muted, SMLSIZE)
 end
 
 -- Nudge offset 0..amp px (0.6 s cosine cycle) for an arrow that asks for more
 -- stick deflection.
 local function nudge(amp)
   return math.floor(amp * (0.5 - 0.5 * math.cos(getTime() % 60 / 60 * 2 * math.pi)) + 0.5)
+end
+
+-- Scroll triangle tw x th px with its top at y: dir -1 up, 1 down.
+local function scrollArrow(cx, y, tw, th, dir, col)
+  local hw = math.floor(tw / 2)
+  local base = dir < 0 and y + th or y
+  fillTri(cx - hw, base, cx + hw, base, cx, dir < 0 and y or y + th, col)
+end
+
+-- The same following the elevator (ele -1..1): accent while it leans that way,
+-- nudging by up to amp px while the next step can start (armed).
+local function leanArrow(cx, y, tw, th, dir, ele, armed, amp)
+  local lean = -dir * (ele or 0) > 0.05   -- elevator up (positive) moves the selection up
+  local d = (lean and armed) and dir * nudge(amp) or 0
+  scrollArrow(cx, y + d, tw, th, dir, lean and COLORS.accent or COLORS.muted)
 end
 
 -- Stick gesture hint: a stick symbol whose knob follows the live sticks (o.stick
@@ -446,14 +503,13 @@ end
 -- button width and the gap beside the symbol. Design px for 800 wide.
 -- hintTop: the top of the hint at the zone's bottom.
 local function hintTop(z)
-  local k = math.min(z.w / 800, (z.h - HDR_H) / 418)
-  return z.h - math.max(1, math.floor(6 * k + 0.5)) - math.max(1, math.floor(30 * k + 0.5))
+  local L = flightLayout(z)
+  return z.h - L.s(6) - L.s(30)
 end
 local function drawStickHint(z, o)
-  local kx = z.w / 800
-  local k = math.min(kx, (z.h - HDR_H) / 418)
-  local function sc(v) return math.max(1, math.floor(v * k + 0.5)) end
-  local h, bw, gap, line = sc(30), o.bw or math.floor(120 * kx + 0.5), o.gap or sc(14), sc(2)
+  local L = flightLayout(z)
+  local sc = L.s
+  local h, bw, gap, line = sc(30), o.bw or L.x(120), o.gap or sc(14), sc(2)
   local r = math.max(2, sc(6))
   local left, right, hold, stick, armed = o.left, o.right, o.hold or 0, o.stick or 0, o.armed
   local y = o.cy and o.cy - math.floor(h / 2) or z.h - sc(6) - h
@@ -554,29 +610,27 @@ end
 
 -- The column's inner width from all entries, so the page beside it stays put
 -- when an entry or the whole menu is not offered.
-local function menuInner(z, k, sc)
+local function menuInner(sc)
   local lw = 0
   for _, label in pairs(MENU_LABEL) do lw = math.max(lw, textW(label, SMLSIZE)) end
-  return math.max(lw + sc(16), sc(30) + sc(8) + textW("Open", SMLSIZE) + sc(48), math.floor(86 * k + 0.5))
+  return math.max(lw + sc(16), sc(30) + sc(8) + textW("Open", SMLSIZE) + sc(48), sc(86))
 end
 
 -- Width of the column and its line: kept free on the wait page also without a menu.
 local function menuWidth(z)
-  local k = math.min(z.w / 800, (z.h - HDR_H) / 418)
-  local function sc(v) return math.max(1, math.floor(v * k + 0.5)) end
-  return menuInner(z, k, sc) + 2 * sc(12) + sc(2)
+  local sc = flightLayout(z).s
+  return menuInner(sc) + 2 * sc(12) + sc(2)
 end
 
 local function menuLayout(z, hint)
-  local k = math.min(z.w / 800, (z.h - HDR_H) / 418)
-  local function sc(v) return math.max(1, math.floor(v * k + 0.5)) end
+  local sc = flightLayout(z).s
   local pad, gap, line, hgap = sc(12), sc(10), sc(2), sc(8)
-  local inner = menuInner(z, k, sc)
+  local inner = menuInner(sc)
   local n = #hint.items
   -- room for a triangle above and below the entries (as on the pack selection)
   local triW, triH, triGap = sc(12), sc(7), sc(3)
   local top = HDR_H + pad + triH + triGap
-  local th = math.min(math.floor(86 * k + 0.5),
+  local th = math.min(sc(86),
                       math.floor((hintTop(z) - pad - triH - triGap - top - (n - 1) * gap) / n))
   local fh, is = fontH(SMLSIZE), sc(34)
   local lay = { items = hint.items, sel = hint.sel, pad = pad, bw = textW("Open", SMLSIZE) + sc(48), hgap = hgap,
@@ -623,21 +677,8 @@ local function drawMenu(ctx, z, w, lay)
   -- A triangle above and below while the selection can move that way: accent
   -- while the elevator leans that way, nudging until the step counts.
   local t = lay.tri
-  local hw = math.floor(t.w / 2)
-  for dir = -1, 1, 2 do   -- -1 up, 1 down
-    if dir < 0 and t.sel > 1 or dir > 0 and t.sel < t.n then
-      local lean = -dir * (w.stickEle or 0) > 0.05   -- elevator up (positive) moves the selection up
-      local d = (lean and w.eleArmed) and dir * nudge(t.amp) or 0
-      local col = lean and COLORS.accent or COLORS.muted
-      if dir < 0 then
-        local ty = t.up + d
-        fillTri(t.cx - hw, ty + t.h, t.cx + hw, ty + t.h, t.cx, ty, col)
-      else
-        local ty = t.down + d
-        fillTri(t.cx - hw, ty, t.cx + hw, ty, t.cx, ty + t.h, col)
-      end
-    end
-  end
+  if t.sel > 1 then leanArrow(t.cx, t.up, t.w, t.h, -1, w.stickEle, w.eleArmed, t.amp) end
+  if t.sel < t.n then leanArrow(t.cx, t.down, t.w, t.h, 1, w.stickEle, w.eleArmed, t.amp) end
   drawStickHint(z, { right = "Open", x = lay.pad, bw = lay.bw, gap = lay.hgap, hold = w.waitHold,
                      stick = w.stick, ele = w.stickEle, armed = w.closeArmed })
 end
@@ -748,7 +789,7 @@ end
 
 -- Pages on the shared column layout (search, flight, preflight, post-flight) in one
 -- block: their helpers free their local slots before the wait page (Lua allows 200).
-local UNITS, U, BAR, NORTH_UP, flightLayout, drawSpeaker, drawSearch, rtext, drawTitle, cutText
+local UNITS, U, BAR, NORTH_UP, drawSpeaker, drawSearch, rtext, drawTitle, cutText
 local drawFlight, SCROLL, drawPre, packMarquee, drawPost
 do
   -- ---------------------------------------------------------------------------
@@ -892,7 +933,6 @@ do
   -- are laid out for 800 x 480 (body 418 px under the header) and scaled to the
   -- zone; text is placed by its baseline.
   -- ---------------------------------------------------------------------------
-  local BODY_H    = 418
   local GPS_W     = 200   -- GPS column in the 800 px design with all three modules on
   local BASELINE  = 0.76   -- baseline inside a text box, as a share of its reported height
   -- Capital letters inside a text box (share of its reported height), for centring
@@ -915,6 +955,28 @@ do
       return false
     end
     return true
+  end
+
+  -- Threshold marks { pct (false: none), rgb }, low (a value below is worse) or high
+  -- (from it up is worse). zoneOf: colour of the zone pct lies in, nil outside; the
+  -- nearest mark wins. zoneSpan: from and to (%) of mark p's zone, up to the next mark.
+  function BAR.zoneOf(marks, high, pct)
+    local zone, best
+    for _, m in ipairs(marks) do
+      local p = m[1]
+      if p and ((high and pct >= p) or (not high and pct < p))
+         and (not best or (high and p > best) or (not high and p < best)) then zone, best = m[2], p end
+    end
+    return zone
+  end
+  function BAR.zoneSpan(marks, high, p)
+    local a, b = high and p or 0, high and 100 or p
+    for _, o in ipairs(marks) do
+      local q = o[1]
+      if q and high and q > p and q < b then b = q end
+      if q and not high and q < p and q > a then a = q end
+    end
+    return a, b
   end
 
   -- Zones style: the bar (lightened end from solid % on) and beside it, towards the
@@ -940,18 +1002,12 @@ do
       if fl > sl then fillBar(x, y, fl, bt, r, resCol) end
       if sl > 0 and fillBar(x, y, sl, bt, r, col) and fl > sl then lcd.drawFilledRectangle(x + sl - r, y, r, bt, col) end
     end
-    -- A mark's zone runs to the next mark (low: from below it to it, high: from it up).
     local sr = math.floor((st - 1) / 2)   -- strip ends rounded, zones squared where they meet
     fillRounded(sx, sy, sw, sh, sr, COLORS.track)
     for _, m in ipairs(marks) do
       local p = m[1]
       if p then
-        local a, b = high and p or 0, high and 100 or p
-        for _, o in ipairs(marks) do
-          local q = o[1]
-          if q and high and q > p and q < b then b = q end
-          if q and not high and q < p and q > a then a = q end
-        end
+        local a, b = BAR.zoneSpan(marks, high, p)
         local pa, pb, c = math.floor(len * a / 100), math.floor(len * math.min(100, b) / 100), rgb(m[2])
         if pb - pa < 2 * sr then
           if vertical then lcd.drawFilledRectangle(sx, sy + h - pb, sw, pb - pa, c)
@@ -994,42 +1050,18 @@ do
       if (pct or 0) > lo then
         c = (lo >= solid) and resCol or col
       else
-        local mid, zone, best = lo + step / 2, nil, nil
-        for _, m in ipairs(marks) do
-          local p = m[1]
-          if p and ((high and mid >= p) or (not high and mid < p))
-             and (not best or (high and p > best) or (not high and p < best)) then zone, best = m[2], p end
-        end
+        local zone = BAR.zoneOf(marks, high, lo + step / 2)
         if zone then c = mixRGB(zone, COLORS.rgb.track, BAR.ZONE_TRACK) end
       end
       if vertical then lcd.drawFilledRectangle(x, y + h - b, w, b - a, c)
       else lcd.drawFilledRectangle(x + a, y, b - a, h, c) end
     end
   end
-  local FONTS_LRG = { hero = DBLSIZE, unit = MIDSIZE, cap = SMLSIZE, label = TINSIZE or SMLSIZE,
-                      value = 0, side = MIDSIZE, title = SMLSIZE, stage = BOLD, ready = DBLSIZE }
-  local FONTS_STD = { hero = DBLSIZE, unit = 0, cap = SMLSIZE, label = TINSIZE or SMLSIZE,
-                      value = SMLSIZE, side = 0, title = SMLSIZE, stage = SMLSIZE, ready = MIDSIZE }
   local STAGE_COL = { [1] = WARN_COL, [2] = CRIT_COL }
   -- Colour from a core's level (0 ok, 1 warning, 2 critical): big values and
   -- status green, yellow or red; small values text colour, yellow or red.
   local function levelCol(lvl) return (lvl == nil) and COLORS.fg or STAGE_COL[lvl] or COLORS.ok end   -- no level: neutral
   local function smallCol(lvl) return STAGE_COL[lvl] or COLORS.fg end
-
-  -- Layout context: x from the 800 px design, y from the 418 px body, sizes by the smaller factor.
-  local LAY   -- kept while the zone stays the same
-  function flightLayout(z)
-    if LAY and LAY.w == z.w and LAY.h == z.h then return LAY.L end
-    local kx, ky = z.w / 800, (z.h - HDR_H) / BODY_H
-    local L = { kx = kx, ky = ky, k = math.min(kx, ky), top = HDR_H,
-                f = (z.w >= 700) and FONTS_LRG or FONTS_STD }
-    local X, Y, S, k = {}, {}, {}, L.k   -- design sizes met so far
-    function L.x(v) local r = X[v]; if not r then r = math.floor(v * kx + 0.5); X[v] = r end return r end
-    function L.y(v) local r = Y[v]; if not r then r = HDR_H + math.floor(v * ky + 0.5); Y[v] = r end return r end
-    function L.s(v) local r = S[v]; if not r then r = math.max(1, math.floor(v * k + 0.5)); S[v] = r end return r end
-    LAY = { L = L, w = z.w, h = z.h }
-    return L
-  end
 
   -- Speaker glyph h px high, left edge x, centred on cy; accent while lit (a finder beep),
   -- struck through when muted. The sizes per h are kept (the switch page draws many).
@@ -1588,40 +1620,33 @@ do
     return c
   end
 
-  -- Other page styles are files of their own beside this one
-  -- (/WIDGETS/WINGMAN/<name>.lua), loaded when first shown and dropped when another
-  -- one is chosen. Each returns function(K), K the helpers and constants it draws
-  -- with, and from it its pages (flight, pre). nil for the built-in style and when
-  -- the file is missing or fails. VIEW.more: helpers defined further down.
+  -- Other page styles are files of their own (PIC.open), loaded when first shown and
+  -- dropped when another one is chosen. nil for the built-in style and when the file
+  -- is missing or fails.
   local VIEW = { files = { horizon = true, tiles = true } }
   local function loadView(name)
     if not VIEW.files[name] then name = nil end
     if VIEW.name ~= name then
-      VIEW.name, VIEW.kit, VIEW.pages, PIC.follow = name, nil, nil, nil
-      local chunk = name and loadScript("/WIDGETS/WINGMAN/" .. name .. ".lua")
-      local ok, make = pcall(chunk)
-      if ok and type(make) == "function" then
-        VIEW.kit = {
-          PIC = PIC, core = core, cutText = cutText, mixRGB = mixRGB, DARK_TEXT = DARK_TEXT, CAP_TOP = CAP_TOP, CAP_H = CAP_H,
-          compass = compass, textW = textW, fontH = fontH, dtext = dtext, btext = btext, rtext = rtext,
-          fmt = fmt, fmtMah = fmtMah, fmtAmps = fmtAmps, fmtTimer = fmtTimer, distText = distText,
-          fillRounded = fillRounded, fillTri = fillTri, drawHeartbeat = drawHeartbeat,
-          WARN_COL = WARN_COL, CRIT_COL = CRIT_COL, WARN_RGB = WARN_RGB, CRIT_RGB = CRIT_RGB, STAGE_COL = STAGE_COL,
-          HERO_Y = HERO_Y, BASELINE = BASELINE, HEARTBEAT_R = HEARTBEAT_R, BAR = BAR,
-          levelCol = levelCol, smallCol = smallCol, reserveColor = reserveColor,
-          drawTitle = drawTitle, packTitle = packTitle, drawStage = drawStage,
-          drawNoPack = drawNoPack, drawWarnSign = drawWarnSign,
-          modeParts = modeParts, txLabel = txLabel, satBarsW = satBarsW, drawSatBars = drawSatBars,
-        }
-        for k, f in pairs(VIEW.more or {}) do VIEW.kit[k] = f end
-        ok, VIEW.pages = pcall(make, VIEW.kit)
-        if not ok or type(VIEW.pages) ~= "table" then VIEW.pages = nil end
-        PIC.follow = VIEW.pages and VIEW.pages.follow
-      end
+      if VIEW.name then PIC.drop(VIEW.name) end
+      VIEW.name = name
     end
-    if VIEW.pages then VIEW.kit.COLORS, VIEW.kit.U = COLORS, U end   -- set per refresh
-    return VIEW.pages
+    return name and PIC.open(name)
   end
+
+  for k, f in pairs({
+    PIC = PIC, core = core, cutText = cutText, mixRGB = mixRGB, DARK_TEXT = DARK_TEXT, CAP_TOP = CAP_TOP, CAP_H = CAP_H,
+    compass = compass, textW = textW, fontH = fontH, dtext = dtext, btext = btext, rtext = rtext,
+    fmt = fmt, fmtMah = fmtMah, fmtAmps = fmtAmps, fmtTimer = fmtTimer, distText = distText,
+    fillRounded = fillRounded, fillTri = fillTri, thickLine = thickLine, drawHeartbeat = drawHeartbeat,
+    HDR_H = HDR_H, MONTHS = MONTHS, WHITE = WHITE, flightLayout = flightLayout, drawSpeaker = drawSpeaker,
+    hintTop = hintTop, drawStickHint = drawStickHint, scrollArrow = scrollArrow,
+    WARN_COL = WARN_COL, CRIT_COL = CRIT_COL, WARN_RGB = WARN_RGB, CRIT_RGB = CRIT_RGB, STAGE_COL = STAGE_COL,
+    HERO_Y = HERO_Y, BASELINE = BASELINE, HEARTBEAT_R = HEARTBEAT_R, BAR = BAR,
+    levelCol = levelCol, smallCol = smallCol, reserveColor = reserveColor,
+    drawTitle = drawTitle, packTitle = packTitle, drawStage = drawStage,
+    drawNoPack = drawNoPack, drawWarnSign = drawWarnSign,
+    modeParts = modeParts, txLabel = txLabel, satBarsW = satBarsW, drawSatBars = drawSatBars,
+  }) do PIC.kit[k] = f end
 
   local drawPackList, drawPackRows, packKey   -- pack selection in the battery column, with the preflight page below
 
@@ -1881,22 +1906,13 @@ do
       end
       local tw, th, cx = L.s(12), L.s(7), x + math.floor(w / 2)
       local rows = math.min(#b.packs, maxRows)
-      for dir = -1, 1, 2 do   -- -1 up, 1 down
-        if dir < 0 and cursor > 1 or dir > 0 and cursor < #b.packs then
-          local lean = -dir * (b.ele or 0) > 0.05   -- elevator up (positive) moves the cursor up
-          local top = L.y(PACK_TOP) - L.s(3) - th
-          -- Up: never further than to the title's baseline (small screens have 1 or 2 px).
-          local amp = dir < 0 and math.min(L.s(3), math.max(0, top - L.y(31) - 1)) or L.s(3)
-          local d = (lean and b.eleArmed) and dir * nudge(amp) or 0
-          local col = lean and COLORS.accent or COLORS.muted
-          if dir < 0 then
-            local ty = top + d
-            fillTri(cx - math.floor(tw / 2), ty + th, cx + math.floor(tw / 2), ty + th, cx, ty, col)
-          else
-            local ty = L.y(PACK_TOP + rows * PACK_ROW_H) + L.s(2) + d
-            fillTri(cx - math.floor(tw / 2), ty, cx + math.floor(tw / 2), ty, cx, ty + th, col)
-          end
-        end
+      if cursor > 1 then
+        local top = L.y(PACK_TOP) - L.s(3) - th
+        -- Never further up than to the title's baseline (small screens have 1 or 2 px).
+        leanArrow(cx, top, tw, th, -1, b.ele, b.eleArmed, math.min(L.s(3), math.max(0, top - L.y(31) - 1)))
+      end
+      if cursor < #b.packs then
+        leanArrow(cx, L.y(PACK_TOP + rows * PACK_ROW_H) + L.s(2), tw, th, 1, b.ele, b.eleArmed, L.s(3))
       end
       -- Gesture hint on the status line: elevator moves the cursor (the knob shows
       -- it), aileron held right selects.
@@ -1965,7 +1981,9 @@ do
       end
     end
 
-    VIEW.more = { drawPackList = drawPackList, drawPackRows = drawPackRows, packKey = packKey, secsLeft = secsLeft }
+    local K = PIC.kit
+    K.drawPackList, K.drawPackRows, K.packKey, K.secsLeft = drawPackList, drawPackRows, packKey, secsLeft
+    K.SCROLL = SCROLL
 
     -- The parts of the preflight page; the columns' places in L.preCols.
     local PRE = { groups = {
@@ -2174,417 +2192,22 @@ end
 -- a yellow speech bubble. While the battery core is still working out the pack
 -- the mascot stands still and watches a battery fill up in four steps (the
 -- quad its own, Scout one floating beside the antenna), smiling, and winks once at the end.
--- Mascots drawn in a 150 x 122 design box, scaled with the page; animation from
--- getTime() (rocks on its foot, props spin, arcs pulse outwards, red tip pulses
--- like the heartbeat, eyes blink and now and then look ahead). The API cannot rotate
--- shapes, so the rocking figure is built from triangles and circles at rotated
--- points.
+-- The mascots are in mascot.lua, 150 x 122 design units.
 -- ---------------------------------------------------------------------------
 local mascot, drawBubble, drawWait
 do
   local ctx_packName, ctx_packSince   -- the card's scrolling name restarts with a new name
   local WAIT_TITLE = "LOOKING FOR THE MODEL"
   local WAIT_SUB   = "No telemetry yet"
-  local ROCK_T, ARC_T, BLINK_T = 500, 180, 500   -- periods in getTime ticks
-  local ROCK_DEG = 6                             -- rocking amplitude
-  local LOOK_T, LOOK_FROM, LOOK_TO, LOOK_EASE = 800, 450, 650, 20   -- looks ahead 2 s every 8 s
-  local PIVOT_U, PIVOT_V = 75, 100               -- rocking point (design units)
-  local ARC_R = { 12, 20, 28 }
-  local ANT_DEG = -20    -- antenna leans left, arcs follow it
-  local TIP_DIM = 0.35   -- antenna tip at its dimmest: 35 % red
-  local PROP_DEG = 3     -- prop turn per getTime tick
-  -- Battery check as shares of its run: four steps up to CALC_FULL (each grows
-  -- within CALC_GROW), flash until CALC_FULL + 0.1, one wink at the end (from
-  -- CALC_FULL + 0.1 to + 0.25); CALC_LOOP ticks per round when the core gives no length.
-  local CALC_FULL, CALC_GROW, CALC_LOOP = 0.7, 0.05, 320
-  local BATT_EMPTY = lcd.RGB( 74,  67,  48)
-  local BATT_FLASH = lcd.RGB(255, 244, 176)
+  local CALC_LOOP  = 320   -- battery check: getTime ticks per round when the core gives no length
   local SETUP_ERROR = { title = "Configuration error", lines = { "Please check", "Tool Flight Bag" } }
+  PIC.kit.mascot = PIC.open("mascot")
 
-  -- Quad parts, same in Dark and Light.
-  local CARBON    = lcd.RGB( 38,  38,  38)
-  local PLATE     = lcd.RGB( 42,  42,  42)
-  local BATT      = lcd.RGB(240, 192,  32)
-  local BATT_TOP  = lcd.RGB(246, 216,  96)
-  local LENS      = lcd.RGB( 28,  47,  69)
-
-  -- Props: centre, radii, blade angle, turning direction (diagonal pairs alike).
-  local REAR_PROPS  = { { 38, 66, 20, 5.5, 60, 1 }, { 112, 66, 20, 5.5, 0, -1 } }
-  local FRONT_PROPS = { { 22, 86, 25, 7, 20, -1 }, { 128, 86, 25, 7, 80, 1 } }
-
-  local ELLIPSE_STEPS = 10   -- corners of a prop disc
-  local CORNER_STEPS = 5     -- segments per rounded corner of Scout's head
-
-  -- Convex polygon as a fan from its centre (cu, cv): no seams. rim: its corners,
-  -- u and v in turn. ax to sk turn design points into pixels, as P in the mascots,
-  -- written out here: a call per point costs twice the instructions.
-  local function fan(ax, ay, ck, sk, cu, cv, rim, col)
-    local tri = lcd.drawFilledTriangle or lcd.drawTriangle
-    local n = #rim
-    local cx, cy = (ax + cu * ck - cv * sk) // 1, (ay + cu * sk + cv * ck) // 1
-    local u, v = rim[n - 1], rim[n]
-    local px, py = (ax + u * ck - v * sk) // 1, (ay + u * sk + v * ck) // 1
-    for i = 1, n, 2 do
-      u, v = rim[i], rim[i + 1]
-      local x, y = (ax + u * ck - v * sk) // 1, (ay + u * sk + v * ck) // 1
-      tri(cx, cy, px, py, x, y, col)
-      px, py = x, y
-    end
-  end
-
-  -- Battery check at share p (0..1) of its run: fill level 0..1, flash, wink.
-  local function calcState(p, t)
-    local level, step = 1, CALC_FULL / 4
-    if p < CALC_FULL then
-      local e = math.min(1, (p % step) / CALC_GROW)
-      level = math.min(1, math.floor(p / step) / 4 + 0.25 * (0.5 - 0.5 * math.cos(math.pi * e)))
-    end
-    return level, p >= CALC_FULL and p < CALC_FULL + 0.1 and math.floor(t / 6) % 2 == 0,
-           p >= CALC_FULL + 0.1 and p < CALC_FULL + 0.25
-  end
-
-  -- Wink (^) and smile for the battery check, through the mascot's point mapping P.
-  local function calcCurve(P, u1, v1, du, dv, col)
-    local px, py
-    for i = 0, 4 do
-      local s = i / 4   -- quadratic curve: dv is the bend at the middle
-      local x, y = P(u1 + du * s, v1 + 4 * dv * s * (1 - s))
-      if px then thickLine(px, py, x, y, col); thickLine(px, py + 1, x, y + 1, col) end
-      px, py = x, y
-    end
-  end
-
-  -- Scout's head: accent rim around the body colour, ears on both sides. Rounded
-  -- rectangles, worked out once: centre, corners (for fan), colour name.
-  local S_HEAD = {}
-  for i, b in ipairs({ { 34, 64, 6, 18, 2, "muted" }, { 110, 64, 6, 18, 2, "muted" },
-                       { 40, 46, 70, 56, 16, "accent" }, { 43, 49, 64, 50, 13, "head" } }) do
-    local u, v, w, h, r = b[1], b[2], b[3], b[4], b[5]
-    local rim = {}
-    for q, c in ipairs({ { u + w - r, v + r }, { u + w - r, v + h - r }, { u + r, v + h - r }, { u + r, v + r } }) do
-      for j = 0, CORNER_STEPS do
-        local a = math.rad(-90 + (q - 1) * 90 + j * 90 / CORNER_STEPS)
-        rim[#rim + 1] = c[1] + r * math.cos(a)
-        rim[#rim + 1] = c[2] + r * math.sin(a)
-      end
-    end
-    S_HEAD[i] = { u + w / 2, v + h / 2, rim, b[6] }
-  end
-
-  local function drawScout(mx, my, k, t, sad, calc)
-    local deg = calc and 0 or ROCK_DEG * math.sin(2 * math.pi * (t % ROCK_T) / ROCK_T)
-    local c, sn = math.cos(math.rad(deg)), math.sin(math.rad(deg))
-    -- Design point rotated about the pivot (positive = clockwise), in pixels;
-    -- the constant part worked out once per frame.
-    local ck, sk = c * k, sn * k
-    local ax = mx + (PIVOT_U - PIVOT_U * c + PIVOT_V * sn) * k + 0.5
-    local ay = my + (PIVOT_V - PIVOT_U * sn - PIVOT_V * c) * k + 0.5
-    local function P(u, v)
-      return (ax + u * ck - v * sk) // 1, (ay + u * sk + v * ck) // 1
-    end
-    local function S(n) return math.max(1, math.floor(n * k + 0.5)) end
-    local function rect(u, v, w, h, col)
-      local x1, y1 = P(u, v)
-      local x2, y2 = P(u + w, v)
-      local x3, y3 = P(u + w, v + h)
-      local x4, y4 = P(u, v + h)
-      fillTri(x1, y1, x2, y2, x3, y3, col)
-      fillTri(x1, y1, x3, y3, x4, y4, col)
-    end
-    local function circle(u, v, r, col)
-      local x, y = P(u, v)
-      lcd.drawFilledCircle(x, y, S(r), col)
-    end
-
-    -- Antenna on top of the head, arcs around its tip.
-    local bx, by = P(75, 46)
-    local ex, ey = P(75, 28)
-    local tx, ty = P(75, 23)
-    thickLine(bx, by, ex, ey, COLORS.muted)
-    local level, flash, wink
-    if calc then
-      -- Battery floating right of the antenna: outline, nub, fill.
-      level, flash, wink = calcState(calc, t)
-      local ix, iy = P(92, 14 + 1.5 * math.sin(2 * math.pi * (t % 120) / 120))
-      local iw, ih, lw = S(26), S(13), S(2)
-      lcd.drawRectangle(ix, iy, iw, ih, COLORS.muted, lw)
-      lcd.drawFilledRectangle(ix + iw, iy + S(3.5), S(3), S(6), COLORS.muted)
-      local fw = math.floor((iw - 2 * lw - 2) * level + 0.5)
-      if fw > 0 then lcd.drawFilledRectangle(ix + lw + 1, iy + lw + 1, fw, ih - 2 * lw - 2, flash and BATT_FLASH or BATT) end
-    end
-    if sad then
-      drawHeartbeat(tx, ty, S(5), nil, TIP_DIM)   -- tip stays dim, no arcs
-    elseif lcd.drawAnnulus then
-      local w = math.max(2, math.floor(3 * k + 0.5))
-      for i, r in ipairs(ARC_R) do
-        local ph = ((t - (i - 1) * 30) % ARC_T) / ARC_T
-        if ph > 0.1 and ph < 0.65 then
-          local ro = math.floor(r * k + 0.5)
-          lcd.drawAnnulus(tx, ty, ro - w, ro, (deg - 45) % 360, (deg + 45) % 360, COLORS.accent)
-        end
-      end
-    end
-    if not sad then drawHeartbeat(tx, ty, S(5), TIP_DIM) end   -- tip pulses like the heartbeat, dimmed only
-
-    for _, b in ipairs(S_HEAD) do fan(ax, ay, ck, sk, b[1], b[2], b[3], COLORS[b[4]]) end
-
-    -- Eyes looking up at the antenna, now and then straight ahead (pupils glide
-    -- down and back); a short blink once per rock.
-    local lt = t % LOOK_T
-    local ahead = math.max(0, math.min(1, (lt - LOOK_FROM) / LOOK_EASE, (LOOK_TO - lt) / LOOK_EASE))
-    local pupilV = sad and 73 or (67 + 3 * ahead)   -- sad: looks down
-    local pupilU = 0
-    local blink = (t % BLINK_T) >= 290 and (t % BLINK_T) < 305
-    if calc then pupilV, pupilU, blink = 66.2, 2.5, false end   -- up at the battery
-    for i, eu in ipairs({ 62, 88 }) do
-      if calc and wink and i == 2 then
-        calcCurve(P, eu - 7, 71, 14, -3, COLORS.eyeRing or WHITE)
-      elseif blink then
-        rect(eu - 8, 69, 16, 3, COLORS.eyeRing or WHITE)
-      else
-        if COLORS.eyeRing then circle(eu, 70, 9.5, COLORS.eyeRing) end
-        circle(eu, 70, 8, WHITE)
-        circle(eu + pupilU, pupilV, 4, DARK_TEXT)
-      end
-    end
-    if sad then
-      -- Mouth as a downward arc.
-      local px, py
-      for i = 0, 4 do
-        local s = i / 4   -- quadratic curve (68,93) (75,86) (82,93)
-        local x, y = P(68 + 14 * s, 93 - 14 * s * (1 - s))
-        if px then thickLine(px, py, x, y, COLORS.accent); thickLine(px, py + 1, x, y + 1, COLORS.accent) end
-        px, py = x, y
-      end
-      return
-    end
-    if calc then return calcCurve(P, 70, 88, 10, 2.5, COLORS.accent) end   -- smiles all through the check
-    local mx2, my2 = P(75, 89)
-    lcd.drawCircle(mx2, my2, S(4), COLORS.accent)
-    lcd.drawCircle(mx2, my2, S(3), COLORS.accent)
-  end
-
-  -- The quad's fixed shapes in drawing order, corners worked out once; every frame
-  -- only turns and draws them. Four corners and colour, or a circle: u, v, radius,
-  -- false, colour. Colours are names in COLORS (they change with the theme) or fixed.
-  local Q_BACK, Q_PLATE, Q_BATT, Q_STRAP, Q_BODY = {}, {}, {}, {}, {}
-  do
-    local list
-    local function quad(...) list[#list + 1] = { ... } end
-    local function rect(u, v, w, h, col) quad(u, v, u + w, v, u + w, v + h, u, v + h, col) end
-    -- Straight bar of width w (design units) from one point to another.
-    local function bar(u1, v1, u2, v2, w, col)
-      local du, dv = u2 - u1, v2 - v1
-      local f = w / 2 / math.sqrt(du * du + dv * dv)
-      local nu, nv = -dv * f, du * f
-      quad(u1 + nu, v1 + nv, u2 + nu, v2 + nv, u2 - nu, v2 - nv, u1 - nu, v1 - nv, col)
-    end
-    local function circle(u, v, r, col) list[#list + 1] = { u, v, r, false, col } end
-    -- Rounded rectangle: two crossed rectangles and a circle per corner.
-    local function rounded(u, v, w, h, r, col)
-      rect(u + r, v, w - 2 * r, h, col)
-      rect(u, v + r, w, h - 2 * r, col)
-      circle(u + r, v + r, r, col)
-      circle(u + w - r, v + r, r, col)
-      circle(u + r, v + h - r, r, col)
-      circle(u + w - r, v + h - r, r, col)
-    end
-
-    list = Q_BACK   -- rear arms and motors behind the body
-    bar(75, 80, 38, 74, 4, CARBON)
-    bar(75, 80, 112, 74, 4, CARBON)
-    rect(33, 68, 10, 8, "muted")
-    rect(107, 68, 10, 8, "muted")
-
-    list = Q_PLATE
-    quad(52, 52, 98, 52, 100, 58, 50, 58, PLATE)
-
-    list = Q_BATT   -- top face lighter
-    quad(58, 30, 92, 30, 95, 38, 55, 38, BATT_TOP)
-    rect(55, 38, 40, 15, BATT)
-
-    list = Q_STRAP   -- and the antenna from the battery
-    rect(55, 38, 40, 4, PLATE)
-    quad(72, 30, 78, 30, 79, 38, 71, 38, "strapTop")
-    rect(71, 38, 8, 15, "accent")
-    bar(64, 34, 58, 18, 2.5, "muted")
-
-    list = Q_BODY   -- front arms, bottom plate, front motors with accent caps
-    bar(75, 96, 22, 100, 6, CARBON)
-    bar(75, 96, 128, 100, 6, CARBON)
-    quad(50, 96, 100, 96, 104, 102, 46, 102, PLATE)
-    rect(15, 90, 14, 12, "muted")
-    rect(121, 90, 14, 12, "muted")
-    rect(15, 88, 14, 4, "accent")
-    rect(121, 88, 14, 4, "accent")
-    -- Camera as the face: TPU mount, accent rim, the real lens small on the forehead.
-    rect(47, 64, 5, 32, "tpu")
-    rect(98, 64, 5, 32, "tpu")
-    rounded(51, 60, 48, 40, 9, "accent")
-    rounded(54, 63, 42, 34, 7, "head")
-    circle(75, 67, 1.5, LENS)
-
-    -- Outline of each prop disc, u and v in turn.
-    for _, props in ipairs({ REAR_PROPS, FRONT_PROPS }) do
-      for _, p in ipairs(props) do
-        p.rim = {}
-        for i = 1, ELLIPSE_STEPS do
-          local a = 2 * math.pi * i / ELLIPSE_STEPS
-          p.rim[2 * i - 1], p.rim[2 * i] = p[1] + p[3] * math.cos(a), p[2] + p[4] * math.sin(a)
-        end
-      end
-    end
-  end
-
-  local function drawQuad(mx, my, k, t, sad, calc)
-    local deg = calc and 0 or ROCK_DEG * math.sin(2 * math.pi * (t % ROCK_T) / ROCK_T)
-    local c, sn = math.cos(math.rad(deg)), math.sin(math.rad(deg))
-    -- Design point rotated about the pivot (positive = clockwise), in pixels. The
-    -- loops below write P out instead of calling it: half the instructions.
-    local ck, sk = c * k, sn * k
-    local ax = mx + (PIVOT_U - PIVOT_U * c + PIVOT_V * sn) * k + 0.5
-    local ay = my + (PIVOT_V - PIVOT_U * sn - PIVOT_V * c) * k + 0.5
-    local colors, max = COLORS, math.max
-    local tri, disc, line = lcd.drawFilledTriangle or lcd.drawTriangle, lcd.drawFilledCircle, lcd.drawLine
-    local function P(u, v)
-      return (ax + u * ck - v * sk) // 1, (ay + u * sk + v * ck) // 1
-    end
-    local function S(n) return max(1, (n * k + 0.5) // 1) end
-    local function circle(u, v, r, col)
-      local x, y = P(u, v)
-      disc(x, y, S(r), col)
-    end
-    local function quad(u1, v1, u2, v2, u3, v3, u4, v4, col)
-      local x1, y1 = P(u1, v1)
-      local x2, y2 = P(u2, v2)
-      local x3, y3 = P(u3, v3)
-      local x4, y4 = P(u4, v4)
-      tri(x1, y1, x2, y2, x3, y3, col)
-      tri(x1, y1, x3, y3, x4, y4, col)
-    end
-    local function rect(u, v, w, h, col) quad(u, v, u + w, v, u + w, v + h, u, v + h, col) end
-    local function shapes(list)
-      local ax, ay, ck, sk, tri, colors = ax, ay, ck, sk, tri, colors
-      for i = 1, #list do
-        local s = list[i]
-        local u, v, u2, v2 = s[1], s[2], s[3], s[4]
-        local x1, y1 = (ax + u * ck - v * sk) // 1, (ay + u * sk + v * ck) // 1
-        if v2 then
-          local col = s[9]
-          col = colors[col] or col
-          u, v = s[5], s[6]
-          local x3, y3 = (ax + u * ck - v * sk) // 1, (ay + u * sk + v * ck) // 1
-          u, v = s[7], s[8]
-          tri(x1, y1, (ax + u2 * ck - v2 * sk) // 1, (ay + u2 * sk + v2 * ck) // 1, x3, y3, col)
-          tri(x1, y1, x3, y3, (ax + u * ck - v * sk) // 1, (ay + u * sk + v * ck) // 1, col)
-        else
-          disc(x1, y1, max(1, (u2 * k + 0.5) // 1), colors[s[5]] or s[5])
-        end
-      end
-    end
-    -- Props: disc and three blades (2 px lines) while spinning, only the blades
-    -- when stopped.
-    local spin = sad and 0 or t * PROP_DEG
-    local function props(list)
-      local ax, ay, ck, sk, line, solid = ax, ay, ck, sk, line, SOLID
-      local discCol, accent = colors.disc, colors.accent
-      for n = 1, #list do
-        local p = list[n]
-        local u, v = p[1], p[2]
-        local cx, cy = (ax + u * ck - v * sk) // 1, (ay + u * sk + v * ck) // 1
-        if not sad then fan(ax, ay, ck, sk, u, v, p.rim, discCol) end
-        for i = 0, 2 do
-          local a = math.rad(p[5] + p[6] * spin + i * 120)
-          local bu, bv = u + p[3] * math.cos(a), v + p[4] * math.sin(a)
-          local x, y = (ax + bu * ck - bv * sk) // 1, (ay + bu * sk + bv * ck) // 1
-          line(cx, cy, x, y, solid, accent)
-          line(cx + 1, cy, x + 1, y, solid, accent)
-          line(cx, cy + 1, x, y + 1, solid, accent)
-          line(cx + 1, cy + 1, x + 1, y + 1, solid, accent)
-        end
-        if list == FRONT_PROPS then disc(cx, cy, S(2.5), colors.tpu) end   -- hub on top
-      end
-    end
-
-    shapes(Q_BACK)
-    props(REAR_PROPS)
-    shapes(Q_PLATE)
-    local level, flash, wink
-    if calc then
-      -- Battery check: the front empty, filling in four cells; flashes when full.
-      level, flash, wink = calcState(calc, t)
-      quad(58, 30, 92, 30, 95, 38, 55, 38, flash and BATT_FLASH or BATT_TOP)
-      rect(55, 38, 40, 15, BATT_EMPTY)
-      if level > 0 then rect(55, 42, 40 * level, 11, flash and BATT_FLASH or BATT) end
-      for i = 1, 3 do rect(54.5 + 10 * i, 42, 1, 11, PLATE) end
-    else
-      shapes(Q_BATT)
-    end
-    shapes(Q_STRAP)
-
-    -- Arcs around the antenna's tip.
-    local tx, ty = P(57, 14)
-    if sad then
-      drawHeartbeat(tx, ty, S(5), nil, TIP_DIM)   -- tip stays dim, no arcs
-    elseif lcd.drawAnnulus then
-      local w = math.max(2, math.floor(3 * k + 0.5))
-      local dir = deg + ANT_DEG
-      for i, r in ipairs(ARC_R) do
-        local ph = ((t - (i - 1) * 30) % ARC_T) / ARC_T
-        if ph > 0.1 and ph < 0.65 then
-          local ro = math.floor(r * k + 0.5)
-          lcd.drawAnnulus(tx, ty, ro - w, ro, (dir - 45) % 360, (dir + 45) % 360, COLORS.accent)
-        end
-      end
-    end
-    if not sad then drawHeartbeat(tx, ty, S(5), TIP_DIM) end   -- tip pulses like the heartbeat, dimmed only
-
-    shapes(Q_BODY)
-
-    -- Eyes looking up at the antenna, now and then straight ahead (pupils glide
-    -- down and back); a short blink once per rock.
-    local lt = t % LOOK_T
-    local ahead = math.max(0, math.min(1, (lt - LOOK_FROM) / LOOK_EASE, (LOOK_TO - lt) / LOOK_EASE))
-    local pupilV = sad and 81 or (75 + 3 * ahead)   -- sad: looks down
-    local blink = (t % BLINK_T) >= 290 and (t % BLINK_T) < 305
-    if calc then pupilV, blink = 74.2, false end   -- up at the battery
-    for i, eu in ipairs({ 66, 84 }) do
-      if calc and wink and i == 2 then
-        calcCurve(P, eu - 6, 79, 12, -3, COLORS.eyeRing or WHITE)
-      elseif blink then
-        rect(eu - 7, 77, 14, 3, COLORS.eyeRing or WHITE)
-      else
-        if COLORS.eyeRing then circle(eu, 78, 8.5, COLORS.eyeRing) end
-        circle(eu, 78, 7, WHITE)
-        circle(eu, pupilV, 3.5, DARK_TEXT)
-      end
-    end
-    if sad then
-      -- Mouth as a downward arc.
-      local px, py
-      for i = 0, 4 do
-        local s = i / 4   -- quadratic curve (70,95) (75,89) (80,95)
-        local x, y = P(70 + 10 * s, 95 - 12 * s * (1 - s))
-        if px then thickLine(px, py, x, y, COLORS.accent); thickLine(px, py + 1, x, y + 1, COLORS.accent) end
-        px, py = x, y
-      end
-    elseif calc then
-      calcCurve(P, 71, 90, 8, 2, COLORS.accent)   -- smiles all through the check
-    else
-      local mx2, my2 = P(75, 91)
-      lcd.drawCircle(mx2, my2, S(3), COLORS.accent)
-      lcd.drawCircle(mx2, my2, S(2), COLORS.accent)
-    end
-
-    -- Front props over the arms and the sides of the face.
-    props(FRONT_PROPS)
-  end
-
-  -- Sad Scout left, yellow speech bubble right (tail towards the head), the
-  -- group centred; no details here, they are in the settings tool.
   -- Mascot chosen in the settings tool; the quad unless "scout".
   function mascot(w)
-    return (w and w.mascot == "scout") and drawScout or drawQuad
+    local m = PIC.kit.mascot
+    if not m then return function() end end   -- mascot.lua missing: the page without a figure
+    return (w and w.mascot == "scout") and m.scout or m.quad
   end
 
   -- Sad mascot with a speech bubble: setup error, core missing, widget error. The
@@ -2817,6 +2440,11 @@ do
     if not ctx.pics.side then return end   -- page just opened
     local o, t = ctx.waitLay, getTime()
     local cx, k = o.cx, o.k
+    local intro = PIC.intro
+    if intro and intro.t then   -- start animation: only the quad, the page's parts get ready meanwhile
+      if pcall(intro.draw, ctx, cx - 75 * k, o.my, k, t, intro.t / 100) then return end
+      PIC.introEnd(ctx)
+    end
     local bmp = modelMascot(w)
     if bmp then drawImage(bmp, cx, o.my, k) else
       -- Battery check: share of its run (once), or a repeating round without a length.
@@ -2843,361 +2471,70 @@ do
   end
 end
 
--- Switch page: title with the source of the modes, the switches as cards in
--- rows of four (two left, two right, as on the radio), each with its channel
--- and per position the FC's modes and the special functions, the current
--- position on a darker band; the stick hint with Exit and, with buttons, the
--- next page. The button page (view.page 2): the same cards in rows of three.
--- Each card is a part, worked out again when the core gives a new one; texts too
--- long for their line scroll, together a part of their own per step.
-local drawSwitches
-do
-  local SW_GAP = { card = 10, side = 22 }   -- design px between cards, between the two sides
-  local CARDS = 20                          -- cards on a page at most
-  local floor, max = math.floor, math.max
-
-  -- Draws a card without its scrolling texts, returned as a list: { x, y, colour,
-  -- font, SCROLL text }. pw: card width the padding follows (that of four per
-  -- row, so both pages get the same tiles).
-  local function drawSwitchCard(c, x, y, w, h, wide, pw)
-    local pad = max(3, floor(8 * pw / 180 + 0.5))
-    local fName, fRow, fSym = wide and BOLD or SMLSIZE, SMLSIZE, SMLSIZE
-    local nh, lh = fontH(fName), fontH(fRow)
-    local right, bottom = x + w - pad, y + h - floor(pad / 2)
-    local moving = {}
-    local function line(tx, ty, t, maxW, col)
-      local m = SCROLL.new(t, maxW, fRow)
-      if m then moving[#moving + 1] = { tx, ty, col, fRow, m } else dtext(tx, ty, t, col, fRow) end
-    end
-    fillRounded(x, y, w, h, max(2, floor(pad * 0.75)), COLORS.box)
-    local nameW = textW(c.name, fName)
-    local tag = c.tag
-    if textW(tag, SMLSIZE) > w - 3 * pad - nameW then tag = c.tagShort or tag end
-    tag = cutText(tag, "", max(0, w - 3 * pad - nameW), SMLSIZE)
-    dtext(x + pad, y + pad, c.name, COLORS.fg, fName)
-    dtext(right - textW(tag, SMLSIZE), y + pad + nh - fontH(SMLSIZE), tag, COLORS.muted, SMLSIZE)
-    local rect = lcd.drawFilledRectangle
-    local half = floor(pad / 2)
-    local symW = textW("W", fRow) + pad
-    local tileX, tileW, inset = x + pad, symW - half, max(1, floor(pad / 3))
-    local bandR = max(2, half)
-    local tx = x + pad + symW
-    local tw = right - tx
-    local gh = floor(lh * 0.6)
-    local playX, ghMid = tx + gh + half, floor(lh / 2)
-    local ty = y + pad + nh
-    -- Modes and special functions on separate lines; when that does not fit,
-    -- the functions beside modes only on the current position.
-    local need = 0
-    for _, p in ipairs(c.pos) do need = need + ((p.modes and p.sf) and 2 or 1) end
-    local all = ty + need * lh <= bottom
-    for _, p in ipairs(c.pos) do
-      local sf = p.sf
-      if p.modes and not (all or p.cur) then sf = nil end
-      local lh2 = ((p.modes and sf) and 2 or 1) * lh
-      if ty + lh2 > bottom then break end
-      -- The symbol on a tile over all lines of its position, accent when current.
-      if p.cur then fillRounded(x + half, ty, w - pad, lh2, bandR, COLORS.swCur) end
-      local th = lh2 - 2 * inset
-      local col = p.cur and COLORS.accent or COLORS.swTile   -- two rectangles: 1 px corners, no circles
-      rect(tileX + 1, ty + inset, tileW - 2, th, col)
-      rect(tileX, ty + inset + 1, tileW, th - 2, col)
-      dtext(tileX + floor((tileW - textW(p.sym, fSym)) / 2), ty + inset + floor(th / 2),
-            p.sym, p.cur and COLORS.swOnAccent or COLORS.fg, fSym + VCENTER)
-      if p.modes then line(tx, ty, p.modes, tw, COLORS.fg) end
-      if sf then
-        local sy, sx = p.modes and ty + lh or ty, tx
-        if p.play then
-          drawSpeaker(sx, sy + ghMid, gh, false, false)
-          sx = playX
-        end
-        line(sx, sy, sf, right - sx, COLORS.muted)
-      end
-      ty = ty + lh2
-    end
-    return moving
-  end
-
-  -- The cards of a view by their place on the page, once per view.
-  local function cardsOf(v)
-    local cards, cols = {}, v.cols or 4
-    for n = 1, CARDS do
-      local row = v.rows[floor((n - 1) / cols) + 1]
-      cards[n] = row and row[(n - 1) % cols + 1] or false
-    end
-    return cards
-  end
-  -- Part of card n; its scrolling texts in ctx.swMoving[n].
-  local function cardPart(n)
-    return function(ctx, L, v)
-      local moving = ctx.swMoving
-      moving[n], ctx.swCards = nil, (ctx.swCards or 0) + 1
-      local c = v.cards[n]
-      if not c then return end
-      local z = ctx.zone
-      local x0, right = L.x(18), z.w - L.x(18)
-      local top = L.y(46)
-      local bottom = z.h - fontH(SMLSIZE) - L.s(26)
-      local gap, side, rgap = L.x(SW_GAP.card), L.x(SW_GAP.side), L.s(SW_GAP.card)
-      local cols = v.cols or 4
-      -- Four per row: two left, two right with the wider gap between the sides.
-      local split = cols == 4 and side - gap or 0
-      local cw = floor((right - x0 - split - (cols - 1) * gap) / cols)
-      local pw = floor((right - x0 - side - 2 * gap) / 4)
-      local rows = max(1, #v.rows)
-      local ch = floor((bottom - top - (rows - 1) * rgap) / rows)
-      local r, i = floor((n - 1) / cols), (n - 1) % cols
-      moving[n] = drawSwitchCard(c, x0 + i * (cw + gap) + ((i > 1) and split or 0), top + r * (ch + rgap),
-                                 cw, ch, z.w >= 700, pw)
-    end
-  end
-
-  local PAGE = { first = 2, groups = {
-    { "head", still = true, key = function(_, v) return v.src or false end },
-  }, make = {
-    head = function(ctx, L, v)
-      local x0, right = L.x(18), ctx.zone.w - L.x(18)
-      local title = v.page == 2 and "BUTTONS" or "SWITCHES"
-      drawTitle(L, x0, title)
-      if v.src then
-        local titleR = x0 + L.s(19) + textW(title, L.f.title) + L.x(16)
-        rtext(right, L.y(31), cutText(v.src, "", right - titleR, SMLSIZE), COLORS.muted, SMLSIZE)
-      end
-    end,
-  } }
-  for n = 1, CARDS do
-    PAGE.make[n] = cardPart(n)
-    PAGE.groups[n + 1] = { n, still = true, key = function(_, v) return v.cards[n] end }
-  end
-  -- The scrolling texts at their present step; ctx.swLate: some are still to be
-  -- measured. ctx.swTexts: all of them, for measureAhead.
-  function PAGE.make.moving(ctx)
-    local now, late, all = getTime(), false, {}
-    SCROLL.left = 5
-    for n = 1, CARDS do
-      for _, m in ipairs(ctx.swMoving[n] or {}) do
-        local text, behind = SCROLL.at(m[5], now)
-        dtext(m[1], m[2], text, m[3], m[4])
-        late = late or behind
-        all[#all + 1] = m[5]
-      end
-    end
-    if late then ctx.swLate = (ctx.swLate or 0) + 1 end
-    ctx.swTexts, ctx.swNext, ctx.swFresh = all, 1, true
-  end
-  PAGE.groups[CARDS + 2] = { "moving", still = true, key = function(ctx)
-    return PIC.mark(ctx, "moving", SCROLL.step(getTime()), ctx.swCards, ctx.swLate)
-  end }
-  -- Between two steps: the next one of a few texts per call, not beside the part itself.
-  local function measureAhead(ctx)
-    if ctx.swFresh then ctx.swFresh = nil; return end
-    local all, now = ctx.swTexts or {}, getTime()
-    SCROLL.left = 6
-    while SCROLL.left > 0 and ctx.swNext <= #all do
-      SCROLL.ahead(all[ctx.swNext], now)
-      ctx.swNext = ctx.swNext + 1
-    end
-  end
-
-  function drawSwitches(ctx)
-    local z, w = ctx.zone, ctx.w
-    local v = w.sw
-    if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
-    ctx.swMoving, v.cards = ctx.swMoving or {}, v.cards or cardsOf(v)
-    local shown = ctx.pics and ctx.pics.full
-    PIC.update(ctx, PAGE, flightLayout(z), v, COLORS, v.page or 0)
-    PIC.show(ctx, "head")
-    if shown and ctx.pics.full then   -- the cards all at once
-      for n = 1, CARDS do PIC.show(ctx, n) end
-      PIC.show(ctx, "moving")
-      if not (ctx.ticked or ctx.busy) then measureAhead(ctx) end
-    end
-    drawStickHint(z, { left = "Exit", right = v.more and (v.page == 2 and "Switches" or "Buttons") or nil,
-                       hold = w.waitHold, stick = w.stick, armed = w.closeArmed })
-  end
-end
-
--- Channel page: the channels with mixes as bars from the centre (-100 to
--- +100 %), number, name and value; two columns from five channels on, as many
--- rows as fit. Bottom right the gesture back. Parts: names and tracks, once; the
--- values with their bars; the centre lines on top.
-local drawChannels
-do
-  local floor = math.floor
-  -- The rows' places, kept on v.lay: { row, right edge, cy, bar's x, bar's width, x }.
-  -- Any part may be the first to see a new view, so each one asks here.
-  local function places(L, z, v)
-    if v.lay and v.lay.L == L then return v.lay end
-    local rows = v.rows
-    if #rows == 0 then return {} end
-    local x0, right = L.x(18), z.w - L.x(18)
-    local top, bottom = L.y(50), hintTop(z) - L.s(12)
-    local fh = fontH(SMLSIZE)
-    local cols = #rows > 4 and 2 or 1
-    local per = math.min(math.ceil(#rows / cols), math.max(1, floor((bottom - top) / (fh + L.s(4)))))
-    local rh = math.min(L.s(44), floor((bottom - top) / per))
-    local cgap = L.x(40)
-    local cw = floor((right - x0 - (cols - 1) * cgap) / cols)
-    local numW, nameW = textW("CH32", SMLSIZE), 0
-    for _, r in ipairs(rows) do
-      if r.name ~= "" then nameW = math.max(nameW, textW(r.name, SMLSIZE)) end
-    end
-    local valW, tg = textW("-150%", SMLSIZE), L.x(10)
-    local lay = { barH = math.max(4, floor(rh * 0.35)), nx = numW + tg, L = L }
-    for i = 1, math.min(#rows, cols * per) do
-      local x, cy = x0 + floor((i - 1) / per) * (cw + cgap), top + ((i - 1) % per) * rh + floor(rh / 2)
-      local bx = x + numW + tg + (nameW > 0 and nameW + tg or 0)
-      lay[i] = { rows[i], x + cw, cy, bx, x + cw - valW - tg - bx, x }
-    end
-    v.lay = lay
-    return lay
-  end
-
-  local PAGE = { groups = { { "names", "marks", still = true, key = function(_, v) return v end }, { "values" } }, make = {
-    names = function(ctx, L, v)
-      local z = ctx.zone
-      drawTitle(L, L.x(18), "CHANNELS")
-      if #v.rows == 0 then
-        dtext(floor(z.w / 2), floor((L.y(50) + hintTop(z) - L.s(12)) / 2), "No channel has a mix", COLORS.muted, SMLSIZE + CENTER + VCENTER)
-        return
-      end
-      local lay = places(L, z, v)
-      for _, p in ipairs(lay) do
-        local r, x, cy = p[1], p[6], p[3]
-        dtext(x, cy, "CH" .. r.n, COLORS.muted, SMLSIZE + VCENTER)
-        if r.name ~= "" then dtext(x + lay.nx, cy, r.name, COLORS.fg, SMLSIZE + VCENTER) end
-        if p[5] >= 20 then lcd.drawFilledRectangle(p[4], cy - floor(lay.barH / 2), p[5], lay.barH, COLORS.track) end
-      end
-    end,
-    values = function(ctx, L, v)
-      local lay = places(L, ctx.zone, v)
-      for _, p in ipairs(lay) do
-        local cy, bwid = p[3], p[5]
-        local pct = (p[1].v or 0) * 100 / 1024
-        local a = floor(math.abs(pct) + 0.5)
-        local val = (pct < 0 and a > 0 and "-" or "") .. a .. "%"
-        dtext(p[2] - textW(val, SMLSIZE), cy, val, COLORS.fg, SMLSIZE + VCENTER)
-        if bwid >= 20 then
-          local mid = p[4] + floor(bwid / 2)
-          local fw = floor(bwid / 2 * math.min(1, math.abs(pct) / 100) + 0.5)
-          if fw > 0 then lcd.drawFilledRectangle(pct < 0 and mid - fw or mid, cy - floor(lay.barH / 2), fw, lay.barH, COLORS.accent) end
-        end
-      end
-    end,
-    marks = function(ctx, L, v)
-      local lay = places(L, ctx.zone, v)
-      for _, p in ipairs(lay) do
-        if p[5] >= 20 then
-          lcd.drawFilledRectangle(p[4] + floor(p[5] / 2), p[3] - floor(lay.barH / 2) - L.s(3), 1, lay.barH + 2 * L.s(3), COLORS.fg)
-        end
-      end
-    end,
-  } }
-
-  function drawChannels(ctx)
-    local z, w = ctx.zone, ctx.w
-    if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
-    PIC.update(ctx, PAGE, flightLayout(z), w.ch, COLORS)
-    PIC.show(ctx, "names")
-    PIC.show(ctx, "values")
-    PIC.show(ctx, "marks")
-    drawStickHint(z, { left = "Exit", hold = w.waitHold, stick = w.stick, armed = w.closeArmed })
-  end
-end
-
--- Pack page: the model's packs longest rested first, the suggested on an accent
--- band; per row number, name, cycles, day of the last flight and a bar of the
--- rest (full for the longest). The elevator scrolls (triangles while there is
--- more), aileron held left goes back. ctx.w.pkPer tells the core the rows shown.
--- The list is a part, worked out again when it scrolls or the packs change.
-local drawPacks
-do
-  local function places(L, z)   -- header's y, first row's y, row height, rows that fit
-    local nf, lf = L.f.value, L.f.label
-    local hy = L.y(48)
-    local top = hy + fontH(lf) + L.s(8)
-    local rh = math.max(fontH(nf) + L.s(6), L.s(44))
-    return hy, top, rh, math.max(1, math.floor((hintTop(z) - L.s(20) - top) / rh))
-  end
-
-  local PAGE = { groups = { { "list", still = true, key = function(ctx, v) return PIC.mark(ctx, "packs", v, ctx.w.pkTop) end } }, make = {
-    list = function(ctx, L, v)
-      local z = ctx.zone
-      local hy, top, rh, per = places(L, z)
-      local x0, right = L.x(18), z.w - L.x(18)
-      drawTitle(L, x0, "PACKS")
-      local nf, lf = L.f.value, L.f.label
-      local n = #v.rows
-      local first = math.max(1, math.min(ctx.w.pkTop or 1, n - per + 1))
-      local numW, maxDays = 0, 1
-      for _, r in ipairs(v.rows) do
-        numW = math.max(numW, textW("#" .. r.pos, nf))
-        maxDays = math.max(maxDays, r.days or 0)
-      end
-      local valW = textW("99 d", nf)
-      local more = math.max(0, textW(maxDays .. " d", nf) - valW)   -- 100 days and more: only the bar gives way
-      local dateW = math.max(textW("LAST FLOWN", lf), textW("30 Nov", nf), textW("never", nf))
-      local barR = right - valW - L.s(10)
-      local barL = barR - L.x(150)
-      barR = barR - more
-      local dateR = barL - L.s(16)
-      local cycR = dateR - dateW - L.s(24)
-      local nameX = x0 + numW + L.s(14)
-      local nameW = cycR - textW("999", nf) - L.s(16) - nameX
-      dtext(x0, hy, "PACK", COLORS.muted, lf)
-      dtext(cycR - textW("CYCLES", lf), hy, "CYCLES", COLORS.muted, lf)
-      dtext(dateR - textW("LAST FLOWN", lf), hy, "LAST FLOWN", COLORS.muted, lf)
-      dtext(barL, hy, "RESTED", COLORS.muted, lf)
-      local barH = math.max(4, L.s(9))
-      for i = first, math.min(n, first + per - 1) do
-        local r = v.rows[i]
-        local y = top + (i - first) * rh
-        local cy = y + math.floor(rh / 2)
-        if r.pick then lcd.drawFilledRectangle(x0 - L.s(8), y + 1, right - x0 + L.s(16), rh - 2, COLORS.trail) end
-        local col, sub = r.pick and COLORS.accent or COLORS.fg, r.pick and COLORS.fg or COLORS.muted
-        dtext(x0, cy, "#" .. r.pos, col, nf + VCENTER)
-        dtext(nameX, cy, cutText(r.name or "--", "", nameW, nf), col, nf + VCENTER)
-        local cyc = tostring(r.cycles)
-        dtext(cycR - textW(cyc, nf), cy, cyc, sub, nf + VCENTER)
-        local y4, m2, d2 = string.match(r.last or "", "^(%d+)-(%d+)-(%d+)$")
-        local date = not r.days and "never" or r.days == 0 and "today" or (y4 and tonumber(d2) .. " " .. (MONTHS[tonumber(m2)] or "")) or "--"
-        dtext(dateR - textW(date, nf), cy, date, sub, nf + VCENTER)
-        local by = cy - math.floor(barH / 2)
-        lcd.drawFilledRectangle(barL, by, barR - barL, barH, COLORS.track)
-        local fw = math.floor((barR - barL) * (r.days and r.days / maxDays or 1) + 0.5)
-        if fw > 0 then lcd.drawFilledRectangle(barL, by, fw, barH, r.pick and COLORS.accent or COLORS.muted) end
-        local rest = r.days and (r.days .. " d") or "--"
-        dtext(right - textW(rest, nf), cy, rest, col, nf + VCENTER)
-      end
-      local tw, th, cx = L.s(12), L.s(7), math.floor(z.w / 2)
-      if first > 1 then fillTri(cx - math.floor(tw / 2), hy + th, cx + math.floor(tw / 2), hy + th, cx, hy, COLORS.muted) end
-      if first + per - 1 < n then
-        local ty = top + per * rh + L.s(4)
-        fillTri(cx - math.floor(tw / 2), ty, cx + math.floor(tw / 2), ty, cx, ty + th, COLORS.muted)
-      end
-    end,
-  } }
-
-  function drawPacks(ctx)
-    local z, w = ctx.zone, ctx.w
-    if z.h - HDR_H < 8 * fontH(SMLSIZE) then return end
-    local L = flightLayout(z)
-    local _, _, _, per = places(L, z)
-    w.pkPer = per
-    PIC.parts(ctx, PAGE, L, w.pk, COLORS)
-    drawStickHint(z, { left = "Exit", hold = w.waitHold, stick = w.stick, ele = w.stickEle, armed = w.closeArmed })   -- the elevator scrolls here
-  end
-end
-
 -- Wingman's own core missing or failing: say so instead of an empty page.
 -- Without the Wingman core: the same tile text as the sibling widgets.
 local NO_CORE = { title = "Core missing", lines = { "Reinstall", "Flight Wingman" } }
 local function drawNoCore(ctx) drawBubble(ctx, mascot(), NO_CORE) end
 
+-- Pages of the wait page's menu: files of their own (PIC.open) by the core's view
+-- (w.sw, w.ch, w.pk), dropped once the page is closed. Without its file the same notice.
+local MENU_PAGES = { { "sw", "switches" }, { "ch", "channels" }, { "pk", "packs" } }
+local function drawMenuPage(ctx)
+  local page = PIC.open(PIC.menu)
+  if page then page.draw(ctx) else drawNoCore(ctx) end
+end
+function PIC.menuPage(w)
+  local name
+  for _, p in ipairs(MENU_PAGES) do
+    if w and w[p[1]] then name = p[2]; break end
+  end
+  if PIC.menu and PIC.menu ~= name then PIC.drop(PIC.menu) end
+  PIC.menu = name
+  return name and drawMenuPage
+end
+
+-- ---------------------------------------------------------------------------
+-- Start animation (intro.lua), once after power-on: EdgeTX loads this file at the
+-- start and keeps it over model changes. PIC.intro: { at = loaded, t = ticks played,
+-- last, draw }, nil once it is over or not due. It needs the quad as mascot and the
+-- plain wait page (no link, no setup error) and ends at once without them. While
+-- it runs the core's stick gestures rest (w.intro). Not shown at the start (another
+-- screen, a model without Wingman): never.
+-- ---------------------------------------------------------------------------
+local INTRO_T   = 400    -- length, getTime ticks
+local INTRO_GAP = 25     -- at most this much per call: it waits while a warning covers the widget
+local INTRO_DUE = 2000   -- the widget is created within this time after the start (splash screen up to 15 s)
+PIC.intro = { at = getTime() }
+
+function PIC.introEnd(ctx)
+  PIC.intro = nil
+  PIC.drop("intro")
+  if ctx.w then ctx.w.intro = nil end
+end
+
+-- Moves the animation on; true while it plays. wait: the wait page is due.
+function PIC.introRun(ctx, wait)
+  local I, w, now = PIC.intro, ctx.w, getTime()
+  if not I then return false end
+  if wait and w and w.phase == core.WAITING and not w.setupError and not w.waitTitle and w.mascot ~= "scout" and w.mascot ~= "model" then
+    if not I.t then
+      local file = PIC.open("intro")
+      if file then I.t, I.last, I.draw = 0, now, file.draw end
+    end
+    if I.t then
+      I.t, I.last, w.intro = I.t + math.min(INTRO_GAP, now - I.last), now, true
+      if I.t < INTRO_T then return true end
+    end
+  end
+  PIC.introEnd(ctx)
+  return false
+end
+
 -- ---------------------------------------------------------------------------
 -- Lifecycle
 -- ---------------------------------------------------------------------------
 local function create(zone, options)
+  if PIC.intro and getTime() - PIC.intro.at > INTRO_DUE then PIC.intro = nil end
   local ctx = { zone = zone, options = options }
   if core then
     local ok, w = pcall(core.new)
@@ -3268,6 +2605,7 @@ local function refresh(ctx, event, touchState)
   NORTH_UP = (ctx.options.Compass == 2)
   BAR.style = ctx.w and ctx.w.barStyle or "solid"
   U = (ctx.w and ctx.w.imperial) and UNITS.imperial or UNITS.metric
+  PIC.kit.COLORS, PIC.kit.U = COLORS, U
 
   local z = ctx.zone
   if not COLORS.transparent then
@@ -3281,10 +2619,12 @@ local function refresh(ctx, event, touchState)
     end
   end
 
-  local page = (not w and drawNoCore) or (ctx.fatalError and drawFatal) or (w.setupError and drawWait) or (w.sw and drawSwitches) or (w.ch and drawChannels) or (w.pk and drawPacks) or (w and w.flight and drawFlight) or (w and w.pre and drawPre)
+  local menu = PIC.menuPage(w)
+  local page = (not w and drawNoCore) or (ctx.fatalError and drawFatal) or (w.setupError and drawWait) or menu or (w and w.flight and drawFlight) or (w and w.pre and drawPre)
                or (w and w.search and drawSearch) or (w and w.post and drawPost)
                or (w and w.phase == core.WAITING and drawWait) or drawSearch
-  if not pcall(PIC.header, ctx) or not pcall(page, ctx) then
+  local intro = PIC.introRun(ctx, page == drawWait)
+  if not (intro or pcall(PIC.header, ctx)) or not pcall(page, ctx) then
     dtext(4, 4, "Widget error", COLORS.muted, SMLSIZE)
   end
 end
@@ -3301,5 +2641,8 @@ return {
   create     = create,
   update     = update,
   refresh    = refresh,
-  background = background,
+  background = function(ctx)
+    if PIC.intro then PIC.introEnd(ctx) end   -- not on screen
+    background(ctx)
+  end,
 }

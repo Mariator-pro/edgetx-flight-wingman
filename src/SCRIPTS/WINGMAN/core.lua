@@ -10,7 +10,7 @@
 local M = {}
 -- Single source of the version; the settings tool reads VERSION and API as
 -- text from the head of this file (keep them near the top).
-M.VERSION = "1.5.3"
+M.VERSION = "1.5.4"
 M.API     = { 1, 3 }
 
 -- Simulator test data for the flight, preflight or search page (/SCRIPTS/WINGMAN/demo.lua).
@@ -439,6 +439,9 @@ local function today()
   local d = getDateTime and getDateTime()
   return (d and d.year) and string.format("%04d-%02d-%02d", d.year, d.mon, d.day) or nil
 end
+-- Read-modify-write of the config: starts serializing it with the entry in (w.modesJob),
+-- stepModes finishes over the next ticks. The whole config in one call would pass
+-- EdgeTX's instruction limit from a handful of stored models on.
 -- file: the model the read started on (default the active one).
 local function storeModes(w, entry, file)
   local cfg
@@ -447,8 +450,22 @@ local function storeModes(w, entry, file)
   if sameModes(cfg.modes[file], entry) then return end
   entry.date = today()
   cfg.modes[file] = entry
+  local baseGen = cfg.generation   -- the job raises it
+  w.modesJob = { entry = entry, file = file, baseGen = baseGen, serial = M.newSaveJob(cfg) }
+end
+
+-- One step of the running save per tick, the write in a tick of its own.
+local SAVE_STEP_VALUES = 60
+local function stepModes(w)
+  local job = w.modesJob
+  if not M.stepSaveJob(job.serial, SAVE_STEP_VALUES) then return end
+  if not job.ready then job.ready = true; return end
+  w.modesJob = nil
+  local cur = M.loadConfig()
+  if not cur then return end
+  if cur.generation ~= job.baseGen then return storeModes(w, job.entry, job.file) end   -- the tool saved meanwhile: again on its version
   -- The read may have started on another model: shown only while it is active.
-  if M.saveConfig(cfg) and file == activeModel() then w.modesEntry = entry end
+  if M.writeSaveJob(job.serial) and job.file == activeModel() then w.modesEntry = job.entry end
 end
 
 -- Next request of the mode read (ranges, then ids and names page by page;
@@ -733,6 +750,7 @@ end
 -- armed state (a disarmed FM text seen on this link) only while disarmed. Armed at the
 -- loss, or no known state (no FC or no FM sensor): only with the throttle at the bottom.
 local function sticksFree(w)
+  if w.intro then return false end   -- the widget's start animation hides the menu
   if w.paused and w.pauseArmedAt then return false end   -- armed, not yet confirmed (search)
   local linked = w.connected or (w.paused and w.linkUp)
   if not linked and not (w.searching and w.fs.armedBeforeLoss) then return true end
@@ -1585,27 +1603,52 @@ function M.loadConfig()
   return cfg
 end
 
-local function serialize(v, indent)
-  if type(v) == "string" then return string.format("%q", v) end
-  if type(v) ~= "table" then return tostring(v) end
+-- One open table of a running serialization: its sorted keys and the parts so far;
+-- prefix is the text before it in its parent.
+local function serialFrame(t, indent, prefix)
   local keys = {}
-  for k in pairs(v) do keys[#keys + 1] = k end
+  for k in pairs(t) do keys[#keys + 1] = k end
   table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-  local inner, parts = indent .. "  ", {}
-  for _, k in ipairs(keys) do
-    parts[#parts + 1] = inner .. "[" .. serialize(k, inner) .. "] = " .. serialize(v[k], inner) .. ",\n"
-  end
-  return "{\n" .. table.concat(parts) .. indent .. "}"
+  return { t = t, keys = keys, i = 0, indent = indent, prefix = prefix, parts = {} }
 end
+local function scalar(v) return type(v) == "string" and string.format("%q", v) or tostring(v) end
 
--- Writes the config with a raised generation. True on success. io.open "w"
--- does not truncate on some builds: a shorter text is padded with newlines.
--- io.write reports a full card by returning nil and an error, then the old
--- content goes back.
-function M.saveConfig(cfg)
+-- Saving in steps, so a widget call stays within its instruction limit: a job with the
+-- config's raised generation, stepSaveJob serializes up to `budget` values (true once
+-- all are in), writeSaveJob writes the file (true on success).
+function M.newSaveJob(cfg)
   cfg.schemaVersion = M.CONFIG_SCHEMA_VERSION
   cfg.generation = (cfg.generation or 0) + 1
-  local text = "-- Wingman configuration (auto-generated).\nreturn " .. serialize(cfg, "") .. "\n"
+  return { stack = { serialFrame(cfg, "", "") } }
+end
+
+function M.stepSaveJob(job, budget)
+  local stack = job.stack
+  while not job.text and budget > 0 do
+    local f = stack[#stack]
+    f.i = f.i + 1
+    local k = f.keys[f.i]
+    if k == nil then
+      local s = f.prefix .. "{\n" .. table.concat(f.parts) .. f.indent .. "}"
+      stack[#stack] = nil
+      local parent = stack[#stack]
+      if parent then parent.parts[#parent.parts + 1] = s .. ",\n" else job.text = s end
+    else
+      local inner, v = f.indent .. "  ", f.t[k]
+      local prefix = inner .. "[" .. scalar(k) .. "] = "
+      if type(v) == "table" then stack[#stack + 1] = serialFrame(v, inner, prefix)
+      else f.parts[#f.parts + 1] = prefix .. scalar(v) .. ",\n" end
+    end
+    budget = budget - 1
+  end
+  return job.text ~= nil
+end
+
+-- io.open "w" does not truncate on some builds: a shorter text is padded with newlines.
+-- io.write reports a full card by returning nil and an error, then the old
+-- content goes back.
+function M.writeSaveJob(job)
+  local text = "-- Wingman configuration (auto-generated).\nreturn " .. job.text .. "\n"
   local old
   local ok, f = pcall(io.open, CONFIG_PATH, "r")
   if ok and f then
@@ -1627,6 +1670,14 @@ function M.saveConfig(cfg)
     end
   end
   return false
+end
+
+-- Writes the config with a raised generation in one go (settings tool: no
+-- instruction limit there). True on success.
+function M.saveConfig(cfg)
+  local job = M.newSaveJob(cfg)
+  M.stepSaveJob(job, math.huge)
+  return M.writeSaveJob(job)
 end
 
 -- Module switches of a model: { lipo = bool, link = bool, gps = bool }.
@@ -1844,6 +1895,8 @@ function M.tick(w, on)
   on = on or pollModules(w, now)
   if not w.demo then pcall(readStick, w, now) end
 
+  -- Save of the FC's modes: rests in flight, the write to the SD card blocks the radio.
+  if w.modesJob and not w.armed and not pcall(stepModes, w) then w.modesJob = nil end
   pcall(pollFrames, w, on)
   pcall(updatePhase, w, now, on)
   if w.paused and not w.searching then freshStart(w) end   -- armed anew after the 30 s
